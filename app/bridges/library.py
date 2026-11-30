@@ -9,7 +9,7 @@
    本地 SQLite 查询很快，直接同步返回即可（避免过度设计）。
 
 封面路径：QML 的 `Image.source` 需要 URL 形式，且**不认 Windows 反斜杠**，
-因此统一用 `as_file_url()` 转成 `file:///D:/...`（见 §5.12.5 的路径坑）。
+因此统一用 `as_file_url()` 转成 `file:///D:/...`。
 """
 
 from __future__ import annotations
@@ -142,10 +142,17 @@ class _RankRefreshWorker(NamedThread):
     #: (成功条数, 总条数, 失败条数, 错误说明)
     progress = Signal(int, int)          # (已处理, 总数) —— 状态栏用
     done = Signal(int, int, int, str)    # (成功, 总数, 失败, error)
+    #: 连续网络失败、提前收工：(已处理, 总数, 失败, 原因)。
+    #: 与 `done` 分开：`done` 会写刷新水位，而这一轮只跑了开头几条 ——
+    #: 写水位会把没刷到的条目拖到下一次自动刷新（最长一周）。
+    aborted = Signal(int, int, int, str)
 
     #: 两次请求之间的间隔（秒）。取 1.0 —— Bangumi 的宽松建议值，
     # 本地缓存的"标红点"式高频刷新不需要，这里一轮最多 100 次。
     REQUEST_INTERVAL = 1.0
+
+    #: 连续多少条**网络类**失败就判定"网不通"，提前中止本轮。
+    MAX_CONSECUTIVE_FAILURES = 3
 
     def __init__(
         self,
@@ -186,6 +193,8 @@ class _RankRefreshWorker(NamedThread):
         ok = fail = 0
         total = len(self._pairs)
         error = ""
+        #: 连续的网络类失败数（成功一次就归零；404 之类不计）
+        consecutive = 0
         # 逐条串行：`requests.Session` 不是线程安全的（同 _UploadWorker 的
         # 说明），而且限速本来就要求串行。
         for i, (sid, bid) in enumerate(self._pairs, start=1):
@@ -202,14 +211,34 @@ class _RankRefreshWorker(NamedThread):
                 self._db.update_rank_score(
                     sid, extract_rank(subj), extract_score(subj))
                 ok += 1
+                consecutive = 0
+            except BangumiNotFound as e:
+                # 条目被删 / 被合并：业务失败，不代表网络问题，不计入连续数
+                fail += 1
+                consecutive = 0
+                if fail <= 3:
+                    log.warning("刷新排名跳过 subject_id=%s（bgm=%s）: %s",
+                                sid, bid, e)
+                if not error:
+                    error = str(e)
             except Exception as e:
                 fail += 1
+                consecutive += 1
                 # 只记前几条：一个坏网络会让每条都失败，刷满日志没意义
                 if fail <= 3:
                     log.warning("刷新排名失败 subject_id=%s（bgm=%s）: %s",
                                 sid, bid, e)
                 if not error:
                     error = str(e)
+                if consecutive >= self.MAX_CONSECUTIVE_FAILURES:
+                    # 断网时每条要等 ~13 秒（两次 6s 连接超时 + 间隔），
+                    # 继续跑下去只是刷日志 + 让状态栏一直转，直接收工。
+                    log.warning(
+                        "排名刷新中止：连续 %s 条网络失败（已达 %s 条上限），"
+                        "本轮不记水位，下次启动再试", consecutive,
+                        self.MAX_CONSECUTIVE_FAILURES)
+                    self.aborted.emit(ok, total, fail, str(e))
+                    return
             self.progress.emit(i, total)
             if i < total:
                 self._sleep(self.REQUEST_INTERVAL)
@@ -606,6 +635,7 @@ class LibraryBridge(QObject):
         w = _RankRefreshWorker(self._db, self._api, pairs)
         w.progress.connect(self._on_rank_progress)
         w.done.connect(self._on_rank_done)
+        w.aborted.connect(self._on_rank_aborted)
         w.finished.connect(lambda: retire_worker(self, "_rank_worker", w))
         self._rank_worker = w
         self._rank_progress = f"刷新排名… 0/{len(pairs)}"
@@ -644,6 +674,25 @@ class LibraryBridge(QObject):
                 f"排名已更新 {ok} 条（{fail} 条失败，可稍后重试）")
         else:
             self.statusMessage.emit(f"排名已更新（共 {total} 条）")
+
+    def _on_rank_aborted(self, ok: int, total: int, fail: int,
+                         error: str) -> None:
+        """连续网络失败提前中止：清进度、给提示，但**不写刷新水位**。
+
+        不写水位的理由与 `_stop` 分支相同：这一轮只跑了开头几条，写水位
+        会把没刷到的条目拖到下一次自动刷新（最长一周）。下次启动会重来
+        一轮，网络恢复后手动点「刷新排名」也能立刻跑。
+        """
+        self._rank_progress = ""
+        log.warning("排名刷新提前结束：成功 %s / %s 条，失败 %s 条（%s）",
+                    ok, total, fail, error or "网络错误")
+        self.rankStateChanged.emit()
+        if ok:
+            # 已刷到的那几条已经落库，海报墙可能要按新排名重排
+            self._dirty = True
+            self.subjectsChanged.emit()
+        self.statusMessage.emit(
+            f"刷新排名中止：网络似乎不通（已完成 {ok} 条，稍后可手动重试）")
 
     @Property(bool, notify=rankStateChanged)
     def rankRefreshing(self) -> bool:

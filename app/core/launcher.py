@@ -127,8 +127,6 @@ class PlayerLauncher:
         # 矩形铺满显示器"，但 PotPlayer 达到这个尺寸后**可能还在切换渲染
         # 模式**（窗口模式 → 全屏模式）。此时紧接着发插帧键，小黄鸭虽然在
         # 那一刻抓到了窗口，但随后的渲染模式切换会让捕获失效"。
-        # 手动操作时人按完 Alt+Enter 会自然停顿一下，所以手动没问题、
-        # 程序自动化才会踩到 —— 这正是"手动可以、程序不行"的原因。
         self.fullscreen_settle = fullscreen_settle
 
     def play(self, video_path: str) -> subprocess.Popen:
@@ -174,6 +172,15 @@ class PlayerLauncher:
                 time.sleep(self.fullscreen_settle)
                 log.info("全屏后等待 %.2fs（等渲染模式切换完成）",
                          self.fullscreen_settle)
+            elif win32gui.GetForegroundWindow() != hwnd:
+                # 全屏失败且前台已经不在 PotPlayer 上（典型：小黄鸭弹出的
+                # 浏览器抢了焦点）。这时再发插帧键只会落到别的窗口里，
+                # 比如浏览器里触发全屏/搜索，干脆跳过。
+                log.warning(
+                    "PotPlayer 不在前台（当前=%s），跳过插帧快捷键，"
+                    "避免误发给其它窗口",
+                    _window_desc(win32gui.GetForegroundWindow()))
+                return
         else:
             log.warning("未等到 PotPlayer 窗口，仍尝试发送插帧快捷键")
         self._send_shortcut()
@@ -232,6 +239,15 @@ class PlayerLauncher:
                 except Exception as e:
                     log.debug("附加输入线程失败（继续尝试直接置前）：%s", e)
             try:
+                # Windows 只允许"最近一次输入"的进程调用 SetForegroundWindow，
+                # 否则静默拒绝（不抛异常，只是没效果）。先敲一下 Alt 让本进程
+                # 取得这个资格 —— 这是绕过前台锁定的通用做法。
+                win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+                win32api.keybd_event(
+                    win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+            except Exception as e:
+                log.debug("发送 Alt 以解除前台锁定失败：%s", e)
+            try:
                 win32gui.SetForegroundWindow(hwnd)
                 win32gui.SetFocus(hwnd)
             finally:
@@ -244,6 +260,28 @@ class PlayerLauncher:
                         log.debug("解除输入线程附加失败：%s", e)
         except Exception as e:
             log.debug("强制置前失败：%s", e)
+
+    #: 夺回前台的重试次数 / 每次间隔（秒）。
+    #: 小黄鸭弹出的浏览器通常只在一瞬间抢到前台，多试几次基本能夺回来；
+    #: 5 × 0.15s ≈ 0.75 秒，对播放启动几乎无感。
+    FOCUS_RETRIES = 5
+    FOCUS_RETRY_DELAY = 0.15
+
+    def _ensure_foreground(self, hwnd: int) -> bool:
+        """反复尝试把 `hwnd` 置前，直到它**真的**成为前台窗口。
+
+        返回 True 才允许发按键 —— 单纯调用 `SetForegroundWindow` 不保证
+        生效（系统可能拒绝），必须以 `GetForegroundWindow` 复核。
+        """
+        for i in range(self.FOCUS_RETRIES):
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+            log.info("前台不是 PotPlayer（当前=%s），第 %s/%s 次夺回焦点",
+                     _window_desc(win32gui.GetForegroundWindow()),
+                     i + 1, self.FOCUS_RETRIES)
+            self._force_foreground(hwnd)
+            time.sleep(self.FOCUS_RETRY_DELAY)
+        return win32gui.GetForegroundWindow() == hwnd
 
     def _ensure_fullscreen(self, hwnd: int, wait: float = 3.0) -> bool:
         """按配置的全屏快捷键切换全屏，并**等窗口真的铺满屏幕**。
@@ -262,14 +300,15 @@ class PlayerLauncher:
         if not keys:
             log.warning("未配置全屏快捷键，跳过全屏（WGC 下帧数可能异常）")
             return _is_fullscreen(hwnd)
-        # 发键前**重新夺一次焦点**：小黄鸭启动时会异步弹出浏览器（欢迎页/
-        # 更新页），可能在 _focus_window() 之后才抢走前台 —— 那样 alt+enter
-        # 就发到浏览器上了。
-        # 这里再夺一次，把"置前"与"发键"之间的窗口期压到最小。
-        if win32gui.GetForegroundWindow() != hwnd:
-            log.info("发全屏键前发现前台已变（当前=%s），重新夺回焦点",
-                     _window_desc(win32gui.GetForegroundWindow()))
-            self._force_foreground(hwnd)
+        # 发键前**必须确认前台真的是 PotPlayer**。
+        if not self._ensure_foreground(hwnd):
+            log.warning(
+                "发全屏键前前台被 %s 抢占，重试 %s 次仍未夺回，本次跳过"
+                "全屏（避免按键落到错误窗口）——建议在设置页调大"
+                "「小黄鸭启动延迟」，或在播放时不操作其它窗口",
+                _window_desc(win32gui.GetForegroundWindow()),
+                self.FOCUS_RETRIES)
+            return False
         log.info("发送全屏键时的前台窗口：%s（目标 hwnd=%s）",
                  _window_desc(win32gui.GetForegroundWindow()), hwnd)
         self._send_keys(*keys)

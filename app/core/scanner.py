@@ -285,10 +285,6 @@ def clean_title(name: str) -> str:
 
 def _strip_bracket_blocks(text: str) -> str:
     """去掉噪声括号块，但保留「括号本身就是作品名」的情况。
-
-    【我推的孩子】 → 我推的孩子   （保留内容，仅去括号）
-    【喵萌奶茶屋】葬送的芙莉莲 → 葬送的芙莉莲  （整块删除）
-    [LoliHouse] 无职转生 → 无职转生
     """
     def _repl(m: re.Match) -> str:
         inner = m.group(1).strip()
@@ -547,12 +543,6 @@ def is_extra_file(name: str) -> bool:
 def extract_ep_candidates(name: str) -> list[float]:
     """从文件名提取**全部**集数候选，按可信度从高到低排列。
 
-    为什么返回候选列表而不是单一值：
-    「[Sakurato] 86—Eitisnikkusu— [01v2][AVC-8bit 1080p AAC][CHS]」这类
-    **标题本身就是数字**的文件名，标题里的 86 与括号里的 01 都是
-    "看起来合法"的集数 —— 只取第一个命中的话，86 排在前面、整部作品
-    每一集都会被解析成 86（详情页左列全显示"86"就是这一原因）。
-
     调用方应拿候选列表去 Bangumi 官方集数表里对号（`_pick_ep_index`）：
     能对上官方集数的候选才是真集数；对不上时退回最高可信度候选
     （与旧行为一致，用于未匹配条目 / 接口缺数据的兜底）。
@@ -677,11 +667,6 @@ def _align_by_order(
 ) -> tuple[list[tuple[float, Path]], bool]:
     """官方集数与本地序号**完全对不上**但数量一致时，按顺序配对。
 
-    背景：Re:零 第三季在 Bangumi 被拆成「袭击篇」「反击篇」
-    两个条目，官方 sort 跨篇章连续（袭击篇 51~58、反击篇 59~66），而
-    字幕组的文件名按本篇章从 [01] 编起 —— 按号匹配全部落空，集标题
-    永远回填不上（详情页左列显示的是本地序号 1~8、右边一排文件名）。
-
     做法：两个列表都按各自序号排好、数量又一致，那么第 k 个本地文件
     就对应第 k 个官方集数，并把 **ep_index 改成官方序号** —— 与
     Bangumi 网页、动态、订阅页「已看集数」的口径保持一致
@@ -760,13 +745,6 @@ class ScanCandidate:
     keywords: list[str] = field(default_factory=list)   # 多候选，按优先级排列
     # **兜底关键词**：只在上面这些「具体候选」一个都没匹配上时才用（见
     # `_build_keywords` 与 `_process` 的两遍搜索）。
-    #
-    # 目前只有一样东西会进来：**裸系列名**（「咒术回战」「为美好的世界献上祝福」）。
-    # 它是"实在认不出这一层是什么"时的最后一根稻草，但对同系列每一部都
-    # 几乎同分 —— （咒术回战 死灭回游）：具体候选「咒术回战 死灭回游」
-    # 正确地命中「咒术回战 死灭回游 前篇」(110)，可裸系列名「咒术回战」
-    # 让**第一季**拿到 130 的精确命中，反倒赢了 → 整部死灭回游被并进第一季。
-    # 所以它不能再和具体候选同场竞技，只能当"没别的办法了"的第二遍。
     fallback_keywords: list[str] = field(default_factory=list)
     series_name: str = ""                               # 所属系列（用于聚合展示）
     bangumi_name: str = ""                              # 匹配到的 Bangumi 名称（日志用）
@@ -810,6 +788,12 @@ class ScanWorker(NamedThread):
     # 条目标签是 `pending`（待人工确认），但用户更需要知道的是
     # "这次是网没通"，而不是去手动挑条目。见 _process 里的用法。
     match_failed = Signal(str, str)
+    #: 因连续网络失败提前中止：(已处理, 总数, 原因)。
+    #:
+    #: 与 `failed` 区分：`failed` 表示"扫描挂了"；这里是"网络不通，但已经
+    #: 把发现的条目**全部按本地条目（pending）入库**"——界面应正常刷新
+    #: 海报墙，而不是当成错误。见 bridges/scanner.py 的 _on_scan_aborted。
+    aborted = Signal(int, int, str)
     # 某个条目**被写成待确认（pending）**：携带 (名称, 原因)。
     #
     # **为什么需要它**：桥接层原先靠"日志文本里是否含
@@ -877,6 +861,10 @@ class ScanWorker(NamedThread):
             api, season_mode=season_mode, accept_score=accept_score
         )
         self.matcher.accept_gap = accept_gap
+        #: 连续多少个条目因**网络/接口**原因失败就中止整轮扫描
+        #: （成功匹配、或"确实没匹配到"都会归零）。
+        self._max_network_failures = 3
+        self._network_fail_streak = 0
 
     def run(self) -> None:
         try:
@@ -905,9 +893,25 @@ class ScanWorker(NamedThread):
                 log.warning("匹配失败 %s err=%s", cand.folder_path, e)
                 self.log_message.emit(f"  Bangumi 错误：{e}")
                 self._write_pending(cand, reason=f"API 错误：{e}")
+                self._network_fail_streak += 1
             except Exception as e:
                 log.exception("处理失败 %s", cand.folder_path)
                 self.log_message.emit(f"  处理失败：{e}")
+
+            # 断网时继续跑没有任何收益：每条要等 ~13 秒。但也不能白跑 ——
+            # 剩下的条目**全部按 pending 入库**（名字取目录名、暂无封面），
+            # 海报墙立刻就能看到它们；联网后重新扫描会自动匹配补全。
+            if self._network_fail_streak >= self._max_network_failures:
+                rest = candidates[i:]
+                for rest_cand in rest:
+                    self._write_pending(
+                        rest_cand, reason="扫描中止：网络不通")
+                reason = (f"连续 {self._network_fail_streak} 个条目联网失败"
+                          f"（疑似断网或需要代理）")
+                log.warning("扫描中止：%s；剩余 %s 个条目已先存为待确认",
+                            reason, len(rest))
+                self.aborted.emit(i, total, reason)
+                return
 
     # ========== 一、目录遍历（递归下探） ==========
     def _collect_candidates(self) -> Iterable[ScanCandidate]:
@@ -984,14 +988,6 @@ class ScanWorker(NamedThread):
         # 向下传递的「作品名提示」（**与 series_name 不同，别合并**）：
         # series_name 取的是**最顶层**目录名（用于详情页「同系列」切换），
         # 而这里要的是**离叶子最近**、且确实像作品名的那一层。
-        #
-        # 目录结构是
-        #   青春猪头少年/青春猪头少年不会梦到兔女郎学姐/[DMG&VCB] Seishun.../
-        # 叶子是发布组目录，清洗后只剩半截罗马音「Seishun Buta Yarou wa」
-        # （还因 MAX_LATIN_RUN 被截断）—— 三部剧场版的关键词**完全相同**，
-        # 且都是垃圾。真正的作品名（带中文的那一层）在中间，原先只当成
-        # 「父级」拼进去，导致：（a）拼出来的「父级 半截罗马音」谁都匹配不上；
-        # （b）只用父级时四部作品同分，前二名差距为 0 全部转人工。
         if dir_clean and _CJK_RE.search(dir_clean) \
                 and not is_junk_dir(directory.name) \
                 and not is_season_like(directory.name, self.season_mode) \
@@ -1015,26 +1011,6 @@ class ScanWorker(NamedThread):
         返回 `(series_name, title_hint, season_hint, depth)`，正是
         `_walk` 走到 `folder` 时**收在手里**的那四个值。
 
-        **为什么必须复算**（"重新扫描该条目"之后变成
-        「匹配待确认」，同一条目全库扫描却好好的）：
-        单条目重扫原先只推了一件"父目录名像季数就拿它当 series_name"，
-        `title_hint` / `season_hint` 一律留空 —— 于是同一个目录，
-        "全库扫描"与"单独重扫"算出的关键词完全不同：
-
-            F:\\...\\青春猪头少年\\青春猪头少年不会梦到兔女郎学姐\\[DMG&VCB] Seishun...
-                全扫 → ['青春猪头少年不会梦到兔女郎学姐',
-                        '青春猪头少年 Seishun Buta Yarou wa', ...]
-                重扫 → ['Seishun Buta Yarou wa']   ← 半截罗马音，
-                                                     多部同分 → 前二名差距 0 转人工
-            F:\\...\\命运石之门\\Steins;Gate 全集\\第一季
-                全扫 → ['命运石之门 第一季']        ← 系列名取的是**最顶层**
-                重扫 → ['第一季']                   ← 系列名取成了中间的容器目录
-                                                      「Steins;Gate 全集」，
-                                                      结果连作品名都没进关键词 → 无候选
-
-        两者必须一致 —— "重新扫描该条目"的语义就是"把这一条按全库扫描的
-        方式重跑一遍"，唯一的区别是不遍历其他条目。
-
         `folder` 不在任何媒体库路径下时（用户改过媒体库路径、旧条目仍能
         单扫）无法复算，退回旧行为：目录名像季数就用父目录名当系列名。
         """
@@ -1055,14 +1031,6 @@ class ScanWorker(NamedThread):
             return series_name, title_hint, season_hint, max(0, len(parts) - 1)
         # 兜底（不在任何媒体库路径下，无法复算祖先链）：沿用旧判据 ——
         # 目录名像季数/篇章时，父目录名就是系列名。
-        #
-        # 但**要把名字清洗一遍再存**：早期这里用的是父目录的**原始**名字，
-        # 于是纯参数目录名成了系列名 —— 
-        # 「[DMG] 冴えない彼女の育てかた [BDRip][S1+S2+MOVIE]」被写进
-        # `subjects.series_name`，那一条在详情页**直接"被丢出系列"**
-        # （同系列的其他几条存的是「路人女主的养成方法」，对不上）。
-        # 清洗后为空（整串都是方括号参数）时宁可留空：留空只是"没有系列"，
-        # 而写一个垃圾名会让它和真正的系列成员对不上。
         parent_hint = ""
         if is_season_like(folder.name, self.season_mode):
             parent_hint = clean_title(folder.parent.name)
@@ -1178,62 +1146,12 @@ class ScanWorker(NamedThread):
             current = self._extract_from_packed(directory.name)
 
         # ---- 季数提示（season_hint）：叶子目录名说不出季数时，用目录链上的 ----
-        #
-        # 路径是
-        #   `为美好的世界献上祝福/第二季/[KissSub&FZSD&Xrip][Kono_..._o!_2][BDrip][01_11][...]`
-        # 叶子目录名**整串都是方括号参数**，清洗后为空；`_extract_from_packed`
-        # 也救不回来 —— 那个表示季数的 `_2` 只是一条下划线后缀，既不是
-        # 「S2」也不是「第二季」，所有季数正则都识别不到。于是关键词退化成
-        # 裸系列名「为美好的世界献上祝福」→ **精确命中第一季**，
-        # 第二季的剧集被整体并进第一季条目。
-        #
-        # 而"第二季"这三个字明明就写在上一层目录名上，一路带下来即可。
-        # 仅在叶子没能给出任何信息时套用（current 为空），不去动正常情形。
-        #
-        # **只在 2 季及以上才补**（「为美好的世界献上祝福/第一季」）：
-        # Bangumi 上第一季的正名通常**不带任何季数标记**
-        # （就叫「为美好的世界献上祝福！」），而关键字一旦写了「第一季」，
-        # 就会被"关键词带季数、候选不带 → 名称分降级"那条规则扣到 60 分，
-        # 结果和「爆焰」（105）只差 5 分，前二名差距不足 → 反倒没法匹配。
-        # 而"第一季"本来就是**默认含义**，不写也认得出来，补它有害无益。
-        # ---- 发布组目录名里写着季数时，用「第X季」代替整串罗马音 ----
-        #
-        # （关于我转生变成史莱姆这档事\第三季）：叶子是发布组目录
-        #   「[LoliHouse] Tensei Shitara Slime Datta Ken 3rd Season [48.5-72][…]」
-        # 清洗后是一整串罗马音，还会被 24 字上限截成半截；而**季数就明明白白
-        # 写在里面**（3rd Season）。拿这串罗马音去搜什么都搜不到 ——
-        # 那条只靠一个 70 分的兜底凑合匹配到了**第一季**，
-        # 26 集全部显示成文件名。
-        #
-        # 判据：叶子清洗后**不含中文**（含中文时它自己就是作品名，别动它）
-        # 且目录名里有明确的季数标记。
-        #
-        # **必须"追加"而不是"替换"**（想要成为影之强者 S2）：
-        # 罗马音有时正是唯一能命中的东西 —— 那部的官方译名是「想要成为影之
-        # **实力者**！ 第二季」，与本地目录的「影之**强者**」对不上，
-        # 全靠「Kage no Jitsuryokusha」命中它的别名。替换掉罗马音之后
-        # 那条**直接变成未匹配**了。两种写法都给，让打分去选。
         if current and parent and not _CJK_RE.search(current):
             packed = self._packed_season(directory.name)
             if packed and packed != current:
                 keywords.append(f"{parent} {packed}")
 
         # ---- 季数目录下的「篇章」目录：把季数拼进关键词 ----
-        #
-        # 目录结构 `<作品>/<季>/<篇章名>/`（地错 `第四季/灾厄篇`、`第四季/迷宫篇`）。
-        # Bangumi 的正名是「… 第四季 深章 灾厄篇」/「… 第四季 新章 迷宫篇」——
-        # **中间夹着「深章/新章」**，所以关键词「… 灾厄篇」跟它既不互相包含，
-        # 只能靠"公共前缀"拿到 55 分，而错误的第一季（名字被关键词包含）拿 60，
-        # 结果两集双双并进第一季。
-        #
-        # 关键差别就是**季数**：灾厄篇/迷宫篇都是第四季，第一季不是。
-        # 把目录链上的季数拼进关键词，季数这条硬条件就会把第一季筛掉；
-        # 而"同是第四季"的两条则靠 `_main_name_score` 的尾段检查区分
-        # （要求「灾厄篇」真的出现在候选名里）。
-        #
-        # 判据收紧到"名字以 篇/編/章 结尾、且自己没写季数"—— 这样
-        # 「Re:零 第三季 袭击篇」（自带季数）和「电锯人 剧场版 蕾塞篇」
-        # （上层不是季数目录）都不受影响。
         if (season_hint is not None and season_hint >= 2 and parent and current
                 and extract_season(current, self.season_mode) is None
                 and re.search(r"[篇編章]$", current)):
@@ -1426,11 +1344,7 @@ class ScanWorker(NamedThread):
         # 处理，套用 pending 会凭空多出一条待办提示。manual 表示"由用户
         # 指定/认可的状态"，与详情页 buildMeta 的「已手动指定」文案一致。
         if self.no_match:
-            # **不能用 upsert_subject(bangumi_id=0)**（踩坑）：subjects 表的
-            # `bangumi_id` 有 UNIQUE 约束，而未匹配条目本就没有 bomgumi_id ——
-            # 用 0 当哨兵会导致**第二条未匹配番覆盖第一条**（0 只能存在一个）。
-            # 表里未匹配用的是 NULL（SQLite 的 UNIQUE 允许多个 NULL），
-            # 因此这里走 `upsert_local_subject`（按 folder_path 判重、写 NULL）。
+            # 这里走 `upsert_local_subject`（按 folder_path 判重、写 NULL）。
             subject_id = self.db.upsert_local_subject(
                 folder_path=str(cand.folder_path),
                 display_name=cand.display_name,
@@ -1467,12 +1381,15 @@ class ScanWorker(NamedThread):
             # 单发一个 matchFailed 信号，让界面能弹一条带原因的提示
             # （而不是让用户在一长串 urllib3 重试日志里自己找线索）。
             if result.network_failed:
+                self._network_fail_streak += 1
                 self.log_message.emit(
                     f"  ⚠ 联网匹配失败：{result.network_error or '网络不通'}")
                 self.match_failed.emit(
                     cand.display_name,
                     result.network_error or "网络不通")
             else:
+                # 网络是通的（只是没找到合适的条目），不算断网征兆
+                self._network_fail_streak = 0
                 self.log_message.emit(f"  待手动确认：{result.reason}")
             self._write_pending(cand, reason=result.reason)
             # **计数走信号、不走日志文本**（见 item_pending 的说明）：
@@ -1480,6 +1397,8 @@ class ScanWorker(NamedThread):
             self.item_pending.emit(cand.display_name, result.reason)
             return
 
+        # 匹配上了 = 网络通畅，断网计数归零
+        self._network_fail_streak = 0
         subj = result.subject
         bangumi_id = subj["id"]
 
@@ -1842,10 +1761,7 @@ class ScanWorker(NamedThread):
                 subject_id=subject_id,
                 bangumi_ep_id=ep_id,
                 ep_index=idx,
-                # **必须显式清空 ep_label**（踩坑）：`upsert_episode` 的
-                # `DO UPDATE SET` 只覆盖**传入的列**，没传的列保留旧值 ——
-                # 于是"开关从独立编号切到顺延编号后重扫"时，同一文件的
-                # 旧标签（SP01）会一直留着。正片传空串覆盖。
+                # **必须显式清空 ep_label**。正片传空串覆盖。
                 ep_label="",
                 title=title,
                 file_path=str(v),
@@ -1917,17 +1833,6 @@ class ScanWorker(NamedThread):
             next_extra_idx += 0.5
 
         # ---- 清理陈旧记录（重扫时必须做）----
-        #
-        # `upsert_episode` 以 `file_path` 为唯一键、**只增不改**，所以：
-        #   ① 用户在文件夹里删掉的集，重扫后那一行仍留在库里；
-        #   ② 集数规则变化（如开关从"独立编号"切到"顺延编号"）时，
-        #      同一文件会以新编号再写一行，**旧编号的行成为孤儿** ——
-        #      表现为"关掉开关重扫，SP 还在"。
-        #
-        # 修法：以**本次扫描实际产生的行 id 集合**为准，删掉该 subject 下
-        # 不在集合里的行。这比"重扫前先清空"更安全：清空会先删掉全部行，
-        # 万一中间失败（网络中断导致提前 return），用户会看到空的集数列表；
-        # 而"先写后删"任何时刻都有一份完整数据。
         try:
             alive_ids = self._written_episode_ids
             if alive_ids:

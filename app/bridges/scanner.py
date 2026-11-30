@@ -252,6 +252,7 @@ class ScannerBridge(QObject):
         worker.log_message.connect(self._on_log)
         worker.finished_ok.connect(self._on_ok)
         worker.failed.connect(self._on_failed)
+        worker.aborted.connect(self._on_scan_aborted)
         worker.match_failed.connect(self._on_match_failed)
         worker.item_pending.connect(self._on_pending)
 
@@ -266,10 +267,6 @@ class ScannerBridge(QObject):
     @Slot(int)
     def startSubject(self, subject_id: int) -> None:
         """单个条目重新扫描（详情页「添加」按钮）。
-
-        **为什么需要它**：全量扫描要把整个媒体库跑一遍（每个条目都要
-        发 Bangumi 请求），只为了刷新一部番的集数/标题/别名太浪费。
-        这里只处理该条目自己的目录。
 
         与 `start()` 共用同一套 worker 与信号：进度、日志、完成回调、
         finished 通知全都照旧 —— 界面无需为单扫写第二套处理逻辑。
@@ -341,6 +338,7 @@ class ScannerBridge(QObject):
         worker.log_message.connect(self._on_log)
         worker.finished_ok.connect(self._on_ok)
         worker.failed.connect(self._on_failed)
+        worker.aborted.connect(self._on_scan_aborted)
         worker.match_failed.connect(self._on_match_failed)
         worker.item_pending.connect(self._on_pending)
 
@@ -487,13 +485,6 @@ class ScannerBridge(QObject):
             # 媒体库路径：**只用于复算祖先上下文**（关键词 / series_name
             # 都靠它，见 ScanWorker._ancestor_state），不参与挑候选
             # （`only_folder` 一给就只从所选目录下探）。
-            #
-            # 早先传 `[]`，于是加进来的目录若**名字本身不是作品名** ——
-            # 典型是发布组目录「[DMG&VCB-Studio] Seishun Buta Yarou wa …」——
-            # 关键词会退化成被 MAX_LATIN_RUN 截断的半截罗马音，多部作品
-            # 同分、前二名差距 0，直接转人工（与"重新扫描"那次是同一个坑）。
-            # 所选目录不在媒体库里（"添加"本来就允许任意目录）时复算失败，
-            # 自动退回旧行为。
             self._config.library_paths,
             self._api,
             self._db,
@@ -516,6 +507,7 @@ class ScannerBridge(QObject):
         worker.log_message.connect(self._on_log)
         worker.finished_ok.connect(self._on_ok)
         worker.failed.connect(self._on_failed)
+        worker.aborted.connect(self._on_scan_aborted)
         worker.match_failed.connect(self._on_match_failed)
         worker.item_pending.connect(self._on_pending)
 
@@ -569,11 +561,7 @@ class ScannerBridge(QObject):
         self.logMessage.emit(f"✓ 已匹配：{name}")
 
     def _on_log(self, msg: str) -> None:
-        # **不要在这里靠文本匹配计数**（踩坑）：原先写的是
-        # `if "待手动确认" in msg: self._pending += 1` —— 把展示用的日志
-        # 文案当成了协议。后来网络失败那条日志改成了"⚠ 联网匹配失败"
-        # （文案不同），计数便静默漏掉那类条目：界面报"待确认 0"，
-        # 而库里确实多了一条 pending。现在改由 `_on_pending` 计数。
+        # **不要在这里靠文本匹配计数**。由 `_on_pending` 计数。
         self.logMessage.emit(msg)
 
     def _on_pending(self, name: str, reason: str) -> None:
@@ -630,6 +618,20 @@ class ScannerBridge(QObject):
         self._set_running(False)
         log.error("扫描失败：%s", msg)
         self.failed.emit(msg)
+
+    def _on_scan_aborted(self, done: int, total: int, reason: str) -> None:
+        """连续网络失败提前收工：剩下的条目已按 pending 入库。
+
+        **不走 `_on_finished_hook`**：那是真正扫完后的「在看/动态」同步，
+        断网时联网本来就不通，触发只会多几条失败日志。
+        """
+        self._set_running(False)
+        self._result_summary = (
+            f"扫描中止：{reason}。已先按本地条目入库 {total} 个"
+            f"（无封面、名字取目录名），可先浏览海报墙；联网后重新扫描即可自动匹配。")
+        self.resultSummaryChanged.emit()
+        log.warning("扫描提前结束（%s/%s）：%s", done, total, reason)
+        self.finished.emit(self._matched, self._pending)
 
     def _on_match_failed(self, name: str, reason: str) -> None:
         """某条目因网络原因未匹配上 → 原样转发给 QML 弹黄色提示。"""
