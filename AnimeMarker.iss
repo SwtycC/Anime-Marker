@@ -15,6 +15,10 @@
 #define MyAppPublisher "SwtycC"
 #define MyAppURL "https://github.com/SwtycC/Anime-Marker"
 #define MyAppExeName "AnimeMarker.exe"
+; Must match the AppUserModelID set by app/qml_app.py (packaged mode only).
+; Without a Start Menu shortcut carrying this AUMID, Windows taskbar ignores
+; the window icon and falls back to the exe icon.
+#define MyAppID "AnimeMarker.AnimeMarker"
 #define DoubleAmp(Value) StringChange(Value, "&", "&&")
 #define EscapeConstArgument(Value) StringChange(StringChange(StringChange(Value, "%", "%25"), ",", "%2c"), "}", "%7d")
 
@@ -81,8 +85,10 @@ Source: "dist\AnimeMarker\_internal\*"; DestDir: "{app}\_internal"; Flags: ignor
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files.
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+; AppUserModelID is what makes the taskbar show the app icon (from the exe)
+; instead of a generic one on the very first launch.
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID={#MyAppID}
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; AppUserModelID={#MyAppID}
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#DoubleAmp(MyAppName)}}"; Flags: nowait postinstall skipifsilent

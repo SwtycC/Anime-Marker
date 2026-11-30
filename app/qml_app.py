@@ -386,8 +386,7 @@ class QmlApp:
         #
         # 用户在设置页改了 qBittorrent 地址/密码、或改了轮询间隔，
         # 必须重新下发才能生效 —— `RssService` 的定时器间隔与 `QbClient`
-        # 都是构造时读入的（同 ProgressMonitor 的坑，见 PlayerBridge.
-        # apply_config 的说明）。不重启程序就该生效。
+        # 都是构造时读入的。不重启程序就该生效。
         self.qb_client = self._build_qb_client()
         self.rss_service.set_qb(self.qb_client)
         self.rss_service.apply_config()
@@ -489,21 +488,25 @@ class QmlApp:
 
     # ---------- 启动 ----------
     def run(self, argv: list[str]) -> int:
-        # 任务栏归组 / 图标：Windows 按 AppUserModelID 认应用。
-        # 不显式设置时，从源码运行会归到 python.exe 名下 —— 表现为任务栏
-        # 显示 Python 图标、把本项目和其他 Python 程序并成一组，且会盖掉
-        # 下面 setWindowIcon() 的效果。必须在创建窗口之前调用。
+        # 任务栏图标：Windows 只认「AppUserModelID → 开始菜单里注册的快捷方式」
+        # 的图标，窗口图标（setWindowIcon / setIcon）在任务栏上会被忽略。
         #
-        # 开发态用带 `.Dev` 后缀的独立 AUMID。
-        if sys.platform == "win32":
+        # 所以打包态做了两件事，缺一不可：
+        #   · 这里设置 AUMID = AnimeMarker.AnimeMarker；
+        #   · 安装包的 [Icons] 用 AppUserModelID 参数注册同名快捷方式
+        #     （见 anime_marker.iss），图标指向 exe（即 logo）。
+        # 两者对上，第一次打开任务栏就是 logo，不必等缓存刷新。
+        #
+        # 开发态不设：源码运行时 exe 是 pythonw.exe，没有配套快捷方式，
+        # 设了只会拿到系统默认图标，不如不设（沿用 Python 图标）。
+        if sys.platform == "win32" and is_frozen():
             try:
                 import ctypes
 
-                aumid = ("AnimeMarker.AnimeMarker.Dev" if not is_frozen()
-                         else "AnimeMarker.AnimeMarker")
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(aumid)
-            except (AttributeError, OSError):
-                log.warning("AppUserModelID 设置失败，任务栏图标可能沿用 python.exe")
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                    "AnimeMarker.AnimeMarker")
+            except OSError:             # pragma: no cover - 防御性
+                log.warning("AppUserModelID 设置失败，任务栏可能显示默认图标")
 
         app = QApplication(argv)
         app.setApplicationName("Anime Marker")
@@ -609,9 +612,17 @@ class QmlApp:
         if not roots:
             log.error("QML 加载失败（rootObjects 为空）：%s", main_qml)
             return 1
-        self._fit_window_to_columns(roots[0])
-        self.window = roots[0]
+        window = roots[0]
+
+        # 先设窗口图标、复核尺寸，最后才显示（Main.qml 里窗口是 visible: false，
+        # 由这里放行）。
+        if icon_path.exists():
+            window.setIcon(QIcon(str(icon_path)))
+
+        self._fit_window_to_columns(window)
+        self.window = window
         self.theme_bridge.window = self.window
+        window.setVisible(True)
         # 文件对话框需要 QWidget 作为父窗口；QML 的 Window 不是 QWidget，
         # 传 None 也能工作（对话框居中到屏幕），但指定父窗口体验更好。
         self.settings_bridge.set_dialog_parent(None)

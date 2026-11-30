@@ -42,7 +42,9 @@ ApplicationWindow {
     y: _startupSize.y >= 0 ? _startupSize.y : y
     minimumWidth: 900
     minimumHeight: 560
-    visible: true
+    // **不要改成 true**：窗口先保持隐藏，由 QmlApp.run 在设置好窗口图标、
+    // 复核完尺寸之后再 setVisible(true)。
+    visible: false
     title: "Anime Marker"
 
     // 窗口底色。
