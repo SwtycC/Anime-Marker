@@ -566,31 +566,20 @@ class LibraryBridge(QObject):
         self._rank_startup_timer.start(60 * 1000)
 
     def waitRankWorker(self, ms: int = 7000) -> None:
-        """退出时**先停止、再等待**排名刷新线程（QmlApp.shutdown 调用）。
+        """退出时先停止、再等待排名刷新线程（QmlApp.shutdown 调用）。
 
-        排名刷新一轮要「条目数 × 1 秒」（上百部就是两三分钟），用户完全
-        可能在它跑着的时候关软件。这时若不等，Python 侧 `LibraryBridge`
-        先析构 → 它持有的 QThread 对象跟着销毁 → 撞上 qt_thread 模块
-        说明里的那颗雷（Qt 6 上是 `qFatal`，进程直接被杀，日志断在半截）。
+        worker 一轮要「条目数 × 1 秒」，必须 `requestStop()` 让它在下一条
+        开始前退出；`wait` 只是给正在飞的请求收尾。超时不强杀：worker 可能
+        正持有 `Database._lock`，`terminate()` 会把锁留死，`db.close()`
+        随之挂住。
 
-        **光等是不够的**：一轮几分钟，等 3 秒等于没等。必须先
-        `requestStop()`，让 worker 在**下一条**开始前退出；等待只是给
-        它收尾的时间。
+        **7 秒不代表一定够**：一次请求会按 `Retry` 重试，最坏 12~24 秒；
+        DNS 卡住更无上界。超时后线程仍在跑，由 shutdown 末尾的
+        `force_exit_if_threads_running()` 结束进程兜底（见
+        utils/qt_thread.py 约定③）。
 
-        **默认 7 秒的来历**：停止只在条目之间检查，最坏情况是"停下时
-        正好有一个请求在飞"，而 `BangumiClient.timeout = 6.0`。常见情况
-        （在两条之间的睡眠里）100ms 内就结束，不会真让用户等 7 秒。
-
-        **超时也不强杀**：worker 可能正持有 `Database._lock`，`terminate()`
-        会把锁永久留死，随后 `db.close()` 直接挂住 —— 那比崩溃更难排查。
-        所以超时只记 warning 并继续关闭流程。请求超时是 6 秒，正常情况下
-        不会等满 7 秒；真超时说明请求卡得比客户端超时还久（极端网络 /
-        接口异常），此时仍可能撞上 Qt 析构，日志要留下证据。
-
-        被停止时 worker **不发 `done`**，因此不会写刷新水位；下次
-        `maybeAutoRefreshRank()` 判定到期时会整轮重来（见 worker 的说明）。
-        顺序上必须在 `self._db.close()` **之前**调用，否则线程里正在
-        `update_rank_score()` 会撞上已关闭的连接。
+        被停止时 worker 不发 `done`，不写刷新水位，下次自动刷新整轮重来。
+        必须在 `self._db.close()` 之前调用，否则线程写库会撞上已关闭的连接。
         """
         # 计时器可能还没触发（60 秒延迟启动）：先停掉，免得关闭过程中再起一轮
         if self._rank_startup_timer is not None:

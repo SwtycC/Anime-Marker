@@ -235,13 +235,23 @@ class EpisodeRefillBridge(QObject):
     def wait_worker(self, ms: int = 7000) -> None:
         """退出时停掉计时器并等待补全线程（QmlApp.shutdown 调用）。
 
-        停止只在**两部之间**生效，所以默认等 7 秒（比客户端单次超时略长，
-        与 LibraryBridge.waitRankWorker 同一口径）。超时也不强杀：worker
-        可能正持有数据库锁，`terminate()` 会把锁留死。
+        停止只在**两部之间**生效，所以等待窗口必须覆盖"正在飞的那一次
+        请求"。补全用的是独立客户端（`timeout=3.0` + `fast_batch`，最多
+        重试 1 次，见 BangumiClient），最坏 ≈ 3s×2 + backoff ≈ 6.5 秒，
+        7 秒足够。
+
+        **注意不能按"单次超时 6 秒"来推等待时间**：默认客户端会重试，
+        一次请求最坏 12~24 秒，7 秒必然等不到（这正是以前 qFatal 的来源）。
+        超时也**不强杀**：worker 可能正持有数据库锁，`terminate()` 会把锁
+        留死。超时后交给 `QmlApp.shutdown()` 末尾的
+        `force_exit_if_threads_running()` 直接结束进程（见
+        utils/qt_thread.py 的约定③），所以这里只需把"没等到"记进日志。
         """
         self._timer.stop()
         w = self._worker
         if w is not None and w.isRunning():
             log.info("等待集标题补全线程结束…")
             w.requestInterruption()
-            w.wait(ms)
+            if not w.wait(ms):
+                log.warning("集标题补全线程未在 %s 秒内结束，"
+                            "将走退出兜底（强制结束进程）", ms // 1000)

@@ -534,6 +534,18 @@ class BangumiClient:
         # 单次请求的超时（连接 + 读取）。
         timeout: float = 6.0,
         fast_probe: bool = False,
+        # **fast_batch：后台批量任务（集标题补全）专用的快速失败模式。**
+        #
+        # 默认策略一次请求最多 4 次尝试，超时 6 秒时最坏能拖到 12~24 秒。
+        # 这种"慢但能成"对后台任务本身可以接受，却会拖垮**退出**：
+        # `QmlApp.shutdown()` 只等 7 秒，等不到就留下运行中的 QThread，
+        # 进程退出时 Qt 析构它直接 qFatal（见 utils/qt_thread.py 约定①③）。
+        #
+        # 补全本来就是"失败就退避重试"的活（调度器有 2/5/10/20/30 分钟
+        # 退避，见 bridges/refill.py），单次请求多等几秒毫无收益。所以这里
+        # 只重试 1 次、且只对 GET（补全只调 get_episodes）：配合调用方给的
+        # timeout=3，最坏 ≈ 3s×2 + backoff ≈ 6.5s，落在 7 秒窗口内。
+        fast_batch: bool = False,
         # 配置里的「用户 ID」—— 即 `/v0/me` 的 `username` 字段（**不是昵称**）。
         #
         # 只有少数端点需要它（如 `GET /v0/users/{username}/collections/{id}`，
@@ -566,6 +578,15 @@ class BangumiClient:
                 total=0,
                 backoff_factor=0,
                 status_forcelist=(),
+                allowed_methods=frozenset(["GET"]),
+            )
+        elif fast_batch:
+            # 后台补全专用：快速失败，失败交给调度器退避（见参数说明）。
+            # 只允许 GET：补全只读，重试任何写操作都没有必要。
+            retry = Retry(
+                total=1, connect=1, read=1,
+                backoff_factor=0.5,
+                status_forcelist=(429, 500, 502, 503, 504),
                 allowed_methods=frozenset(["GET"]),
             )
         else:

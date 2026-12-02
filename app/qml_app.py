@@ -38,6 +38,7 @@ from app.core.qbittorrent_api import QbClient
 from app.core.rss_service import RssService
 from app.utils.logger import setup_logging
 from app.utils.paths import app_data_dir, is_frozen, qml_dir, resource_path
+from app.utils.qt_thread import force_exit_if_threads_running
 
 log = logging.getLogger(__name__)
 
@@ -117,6 +118,10 @@ class QmlApp:
         # ---- 核心服务 ----
         self.db = Database()
         self.api = self._build_api()
+        # 集标题补全用**独立的**客户端：它在退出时最可能正卡在请求上，
+        # 必须快速失败（3 秒单次超时 + 最多 1 次重试），否则 7 秒等不到
+        # 它结束（见 BangumiClient 的 fast_batch 参数与 refill.wait_worker）。
+        self.refill_api = self._build_api(timeout=3.0, fast_batch=True)
 
         # ---- 桥接层 ----
         self.library_bridge = LibraryBridge(self.db, self.api)
@@ -368,6 +373,8 @@ class QmlApp:
     def _rebuild_services(self) -> None:
         """配置保存后重建依赖配置的对象。"""
         self.api = self._build_api()
+        # 补全用的独立客户端也要跟着换（Token / 代理同样要生效）。
+        self.refill_api = self._build_api(timeout=3.0, fast_batch=True)
         self.scanner_bridge.set_api(self.api)
         self.player_bridge.set_api(self.api)
         self.match_bridge.set_api(self.api)
@@ -375,7 +382,7 @@ class QmlApp:
         self.library_bridge.set_api(self.api)
         # 补全桥接：换 Token / 代理后立刻再试一次 —— 用户很可能正是
         # 为了让集标题补上才去改配置的（401 时它不会自动重试，见 refill.py）。
-        self.refill_bridge.set_api(self.api)
+        self.refill_bridge.set_api(self.refill_api)
         self.refill_bridge.kick_after_config()
         # 换代理 / 换 Token 后立刻补传一次 —— 这正是"自动上传失败"
         # （没开代理）最常见的恢复时刻。开自动上传的开关由桥接层自己判。
@@ -472,11 +479,18 @@ class QmlApp:
             return
         self.scanner_bridge.start()
 
-    def _build_api(self) -> BangumiClient:
+    def _build_api(
+        self,
+        *,
+        timeout: float = 6.0,
+        fast_batch: bool = False,
+    ) -> BangumiClient:
         return BangumiClient(
             token=self.config.get("bangumi", "token", ""),
             api_base=self.config.get("bangumi", "api_base", "https://api.bgm.tv"),
             proxy=self.config.get("bangumi", "proxy", ""),
+            timeout=timeout,
+            fast_batch=fast_batch,
             user_agent=self.config.get(
                 "bangumi", "user_agent", USER_AGENT),
             # 配置里的「用户 ID」= username（不是昵称）。只有几个端点要它，
@@ -585,8 +599,9 @@ class QmlApp:
 
         # 桥接层：QML 侧直接用 library / scanner 这两个名字
         self.scanner_bridge.set_api(self.api)
-        # 补全线程用同一个客户端（代理 / Token 配置与扫描保持一致）
-        self.refill_bridge.set_api(self.api)
+        # 补全线程用**独立的快速失败客户端**（代理 / Token 配置与扫描
+        # 一致，只是超时与重试更短，保证退出时能在 7 秒内收尾；
+        self.refill_bridge.set_api(self.refill_api)
         # 海报墙展示模式：固定方案（同上）
         self.library_bridge.set_display_mode(SEASON_DISPLAY)
         # 排名自动刷新间隔（0 = 关闭）。启动时先下发，再排一次"是否该刷"。
@@ -867,6 +882,13 @@ class QmlApp:
         except Exception as e:  # pragma: no cover - 防御性
             log.warning("关闭数据库失败：%s", e)
         log.info("QML 应用关闭")
+
+        # **最后一步**：上面所有 wait 都可能超时（一次 HTTP 请求会重试，
+        # 耗时比"单次超时"长；DNS 卡住更是没有上界）。超时时线程对象还
+        # 活着，函数返回后 QmlApp 析构 → Qt 销毁运行中的 QThread → qFatal。
+        # 这里若有线程还在跑，记录线程名并直接结束进程（见
+        # utils/qt_thread.py 的约定③）。没有线程在跑时什么都不做。
+        force_exit_if_threads_running()
 
 
 def main() -> int:
