@@ -611,13 +611,19 @@ class BangumiClient:
             # 重试几乎不会改变结论。
             # read=3 保留：读超时可能是服务端偶发慢，重试有意义。
             # 这样最坏等待 ≈ 6s×2（连接）+ 少量读重试。
+            #
+            # 本会话只承担**读**：GET + 语义为读的 POST（`search_subjects`）。
+            # 不要把会写数据的方法列进 `allowed_methods`：写请求走下方独立的
+            # `_write_session`，因为写请求的读超时结果未知（服务端可能已生效），
+            # 自动重发会在 Bangumi 动态里留下重复记录。
             retry = Retry(
                 total=3, connect=1, read=3,
                 backoff_factor=0.5,
                 status_forcelist=(429, 500, 502, 503, 504),
-                # PATCH 也要列进来：标记单集看过用的是 PATCH（见 mark_episode_watched）。
-                # 该操作是幂等的（把某集置为"看过"），重试不会产生副作用。
-                allowed_methods=frozenset(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+                # 读会话也承载"只读 POST"：`search_subjects` 的搜索端点在
+                # 官方 spec 里就是 POST，但语义是读，重试是安全的。
+                # 真正会写数据的 POST/PATCH 走下面的 `_write_session`。
+                allowed_methods=frozenset(["GET", "POST"]),
             )
         adapter = HTTPAdapter(max_retries=retry)
         self.session.mount("https://", adapter)
@@ -651,6 +657,32 @@ class BangumiClient:
             # 这个会话也被封面下载复用（cover_cache.download 传的就是它），
             # 一并受益 —— 否则会出现"API 走代理、封面不走"的半截状态。
             self.session.trust_env = False
+
+        # ---- 写请求专用会话 ----
+        #
+        # 与读会话分开，是因为重试策略必须按"这个请求会不会写数据"来分，
+        # 而不是按 HTTP 方法名分 —— 同一个 POST 既可能是写（改收藏状态），
+        # 也可能是读（搜索）。
+        #
+        # 写请求的读超时**一律不重试**：请求可能已在服务端生效，重发会在
+        # Bangumi 动态里留下重复的「看过 ep.N」。5xx 同样不自动重试 ——
+        # 状态未知，交给上层先核对远端。只有连接错误（请求根本没发出去）
+        # 按 connect=1 重试一次。
+        #
+        # 会话的认证头 / 代理 / trust_env 与读会话保持一致（见上面）。
+        write_retry = Retry(
+            total=1, connect=1, read=0,
+            backoff_factor=0.5,
+            status_forcelist=(),
+            allowed_methods=frozenset(),
+        )
+        self._write_session = requests.Session()
+        wadapter = HTTPAdapter(max_retries=write_retry)
+        self._write_session.mount("https://", wadapter)
+        self._write_session.mount("http://", wadapter)
+        self._write_session.headers.update(dict(self.session.headers))
+        self._write_session.proxies = dict(self.session.proxies)
+        self._write_session.trust_env = self.session.trust_env
 
     # ---------- 底层 ----------
     @staticmethod
@@ -711,11 +743,18 @@ class BangumiClient:
 
         单独写一个是因为 Bangumi 的"更新"类端点用 PATCH（如章节收藏），
         复用一个 `_request(method, ...)` 反而更绕。
+
+        **本方法不会自动重试读超时**（适配器的重试策略只对 GET 生效）。
+        写请求发出后，读超时只说明响应没回来，服务端可能已经生效；
+        需要重发时必须先核对远端状态，否则会在 Bangumi 动态里留下重复记录
+        （见 `bridges/inprogress._UploadWorker`）。
         """
         url = f"{self.api_base}{path}"
         label = self._subject_label(path, {})
         try:
-            resp = self.session.patch(url, json=json, timeout=self.timeout)
+            # 写会话：读超时不重试（见 `_write_session` 的说明）
+            resp = self._write_session.patch(
+                url, json=json, timeout=self.timeout)
             resp.raise_for_status()
             return resp.json() if resp.content else {}
         except requests.RequestException as e:
@@ -724,12 +763,20 @@ class BangumiClient:
             log.warning("Bangumi PATCH %s 失败%s: %s", url, label, e)
             raise BangumiError(self._network_hint(e, url)) from e
 
-    def _post(self, path: str, json: Any = None) -> Any:
+    def _post(self, path: str, json: Any = None, *,
+              read_only: bool = False) -> Any:
+        """POST 请求。
+
+        `read_only=True` 用于"语义是读、但方法必须是 POST"的端点
+        （如 `/v0/search/subjects`）：走读会话，允许正常的读重试。
+        默认走写会话 —— 读超时 / 5xx 不自动重发。
+        """
         url = f"{self.api_base}{path}"
         # POST 的订阅 ID 在 body / 路径里，这里只处理路径形式（如标记单集已看）
         label = self._subject_label(path, {})
+        session = self.session if read_only else self._write_session
         try:
-            resp = self.session.post(url, json=json, timeout=self.timeout)
+            resp = session.post(url, json=json, timeout=self.timeout)
             resp.raise_for_status()
             return resp.json() if resp.content else {}
         except requests.RequestException as e:
@@ -798,7 +845,8 @@ class BangumiClient:
         别名列表 —— 见模块级 `extract_aliases()`。**零额外请求**。
         """
         body = {"keyword": keyword, "filter": {"type": [2]}}
-        data = self._post("/v0/search/subjects", json=body)
+        # 搜索是 POST 但语义是读：走读会话，保留读重试
+        data = self._post("/v0/search/subjects", json=body, read_only=True)
         if isinstance(data, dict):
             return data.get("data", [])[:limit]
         return []
@@ -918,6 +966,10 @@ class BangumiClient:
         （同路径的 `PUT /v0/users/-/collections/-/episodes/{episode_id}`
           是单集版，body 只要 `{"type": N}`；本项目用批量版，一次一集。）
         该文档还说：**PATCH 会顺便重算条目的完成度** ✓
+
+        **调用方注意**：本方法是"写"，读超时后结果未知（服务端可能已生效）。
+        补传这类**可能重发**的场景，必须先 GET 核对远端（见
+        `bridges/inprogress._UploadWorker.run`）——`_patch` 不会自动重试读超时。
         """
         body = {"episode_id": [episode_id], "type": 2}
         self._patch(f"/v0/users/-/collections/{subject_id}/episodes", json=body)
@@ -1106,7 +1158,7 @@ class BangumiClient:
     def get_subject_episode_collections(
         self,
         subject_id: int,
-        episode_type: int = 0,
+        episode_type: Optional[int] = 0,
         limit: int = 500,
     ) -> list[dict]:
         """拉取某条目下**当前用户**的逐集收藏状态。
@@ -1114,8 +1166,11 @@ class BangumiClient:
         端点：`GET /v0/users/-/collections/{subject_id}/episodes`
         （路径里的 `-` 表示"当前 Token 对应的用户"，无需 username）
 
-        参数 `episode_type`：0=正片、1=SP、2=OP、3=ED、4=预告。
+        参数 `episode_type`：0=正片、1=SP、2=OP、3=ED、4=预告；
+        **传 None 表示不筛选**（官方 spec：不传则不做章节类型筛选）。
         默认只取正片，避免 OP/ED 混进「观看记录」时间线。
+        上传前核对远端状态时传 None —— 待传清单里也可能有 SP，
+        只查正片会漏掉它们，导致重复标记。
 
         返回每项结构（字段名以文档为准）：
             {
@@ -1132,12 +1187,11 @@ class BangumiClient:
         offset = 0
         while len(out) < limit:
             page_size = min(limit - len(out), 100)
+            params: dict[str, Any] = {"limit": page_size, "offset": offset}
+            if episode_type is not None:
+                params["episode_type"] = episode_type
             data = self._get(
-                f"/v0/users/-/collections/{subject_id}/episodes",
-                episode_type=episode_type,
-                limit=page_size,
-                offset=offset,
-            )
+                f"/v0/users/-/collections/{subject_id}/episodes", **params)
             if not isinstance(data, dict):
                 break
             page = data.get("data", [])

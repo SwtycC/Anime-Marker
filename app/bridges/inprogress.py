@@ -41,7 +41,7 @@ from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 from app.core.bangumi_api import (
     COLLECT_TYPE_DOING, COLLECT_TYPE_DONE, COLLECT_TYPE_DROPPED,
     COLLECT_TYPE_ON_HOLD, COLLECT_TYPE_WISH, BangumiAuthError, BangumiClient,
-    BangumiError,
+    BangumiError, BangumiNotFound,
 )
 from app.core.config import Config
 from app.core.database import Database, EpSyncState
@@ -649,14 +649,22 @@ class _UploadWorker(NamedThread):
       量小（一个条目几十集），串行的成本可以接受，不值得再引入那套复杂度。
     - **逐条独立 try**：单条失败不影响其余；失败的会留在"待上传"里，
       用户再点一次即只补失败的（幂等由调用方的差集筛选保证）。
+    - **每条目先核对远端再 PATCH**：待传判据只看本地 `watched_episodes`，
+      而这张表只在**客户端确认成功**后才写。上一次 PATCH 如果已生效、
+      但响应读超时，本地就会误以为没传过 —— 再 PATCH 一次会在 Bangumi
+      动态里多出一条"看过 ep.N"。所以每个条目先 GET 逐集收藏，
+      已经是 `type=2` 的集直接当成功（不 PATCH）；GET 不到则**本轮不写**
+      （无法确认远端状态时宁可等下次，也不盲发）。
     - **唯一的例外是「Token 被拒」**：401/403 说明服务器不认这个 Token，
       剩下的每一条都会一模一样地失败 —— 继续打下去只是白等（一部番几十集
       就是几十次请求），所以见到就**立即收工**，把原因交给界面说清楚。
     """
 
     progress = Signal(int, int)               # (已处理, 总数)
-    # (成功数, 失败数,
+    # (成功 PATCH 数, 失败数,
     #  {bangumi_id: [成功上传的 bangumi_ep_id, ...]},
+    #  {bangumi_id: [远端已是 type=2、跳过的 bangumi_ep_id, ...]},
+    #  {bangumi_id: {bangumi_ep_id: 远端 updated_at ISO}},
     #  {bangumi_id: [失败的 bangumi_ep_id, ...]},
     #  中止原因)
     # 结果随信号一起送，免得回调里去读可能已被 deleteLater 销毁的 worker ✗
@@ -666,7 +674,7 @@ class _UploadWorker(NamedThread):
     # 失败清单也一并送（而不是回调里拿 uploaded 反推）：
     # **中止时剩下的那些集根本没被尝试**（`return` 掉了），
     # 反推不出它们属于哪一部 —— 而那恰恰是最需要点名的时候。
-    finished_upload = Signal(int, int, object, object, str)
+    finished_upload = Signal(int, int, object, object, object, object, str)
 
     def __init__(
         self,
@@ -684,25 +692,97 @@ class _UploadWorker(NamedThread):
         done = 0
         total = sum(len(eps) for _, eps in self.tasks)
         uploaded: dict[int, list[int]] = {}
+        already: dict[int, list[int]] = {}
+        #: 远端已是 type=2 的集的原始标记时间（信号里要交给主线程写回，
+        #: 用"核对时刻"会把它显示成刚刚看过 —— 见 _on_upload_finished）
+        already_times: dict[int, dict[int, str]] = {}
         failed: dict[int, list[int]] = {}
         aborted = ""            # 非空 = Token 被拒，整批中止（见类说明）
         for bid, eps in self.tasks:
             if aborted:
                 break
+
+            # ---- 0. 先核对远端：这一集是不是已经在 Bangumi 上标过 ----
+            #
+            # 必须在发 PATCH **之前**做。上一次 PATCH 可能是"服务端已生效、
+            # 但响应读超时"，本地 `watched_episodes` 没写成，这集就一直
+            # 留在待传清单里；此时再 PATCH 一次，Bangumi 动态里会多出一条
+            # 相同的"看过 ep.N"（状态幂等，时间线不幂等）。
+            #
+            # `episode_type=None` = 不做类型筛选：待传清单里可能有 SP，
+            # 只查正片会漏掉它们。
+            try:
+                remote = self.api.get_subject_episode_collections(
+                    int(bid), episode_type=None)
+            except BangumiNotFound:
+                # 该条目在 Bangumi 侧没有收藏记录 → 不可能有已标过的集
+                remote = []
+            except BangumiAuthError as e:
+                # Token 已失效：后续条目也会 401，整批收工（与 PATCH 的 401 同策）
+                aborted = str(e)
+                ids = [int(x["bangumi_ep_id"]) for x in eps]
+                fail += len(ids)
+                failed.setdefault(int(bid), []).extend(ids)
+                done += len(ids)
+                log.warning("补传中止（Token 已过期或无效）：条目 %s 核对远端 401，"
+                            "剩余 %s 条未尝试（本地记录都还在，换好 Token 再点一次即可）",
+                            bid, total - done)
+                self.progress.emit(total, total)   # 让进度条走完，别停在半路
+                self.finished_upload.emit(ok, fail, uploaded, already,
+                                          already_times, failed, aborted)
+                return
+            except Exception as e:
+                # **无法确认远端状态 → 本轮整条目不发 PATCH**。
+                # 盲发正是重复标记的来源；失败会触发外层退避，下次再核对。
+                ids = [int(x["bangumi_ep_id"]) for x in eps]
+                fail += len(ids)
+                failed.setdefault(int(bid), []).extend(ids)
+                done += len(ids)
+                log.warning("补传前核对远端失败，跳过条目 %s 的 %s 集"
+                            "（无法确认是否已标过，避免重复；下次会重试）: %s",
+                            bid, len(ids), e)
+                self.progress.emit(done, total)
+                continue
+
+            # bangumi_ep_id → 远端标记时间（ISO；拿不到空串，回退核对时刻）
+            remote_watched = {
+                int((r.get("episode") or {}).get("id") or 0):
+                    _iso_from_epoch(r.get("updated_at"))
+                for r in remote if int(r.get("type") or 0) == 2}
+
+            # 本条目里已经处理过的集（成功 / 失败 / 远端已标过）。
+            # 401 中止时用它算"剩余未尝试"，**不能**只排除当前这一集 ——
+            # 前面的集可能已经成功、也可能已被跳过，重复算进失败名单会让
+            # 计数和界面提示都错。
+            attempted: set[int] = set()
             for ep in eps:
                 eid = int(ep["bangumi_ep_id"])
+                if eid in remote_watched:
+                    # 远端已经是"看过"：只补本地记录，不发 PATCH
+                    already.setdefault(int(bid), []).append(eid)
+                    attempted.add(eid)
+                    when = remote_watched.get(eid)
+                    if when:
+                        already_times.setdefault(int(bid), {})[eid] = when
+                    log.info("补传跳过：条目 %s 第 %s 集已在 Bangumi（type=2），"
+                             "不重复标记", bid, ep.get("ep_index"))
+                    done += 1
+                    self.progress.emit(done, total)
+                    continue
                 try:
                     self.api.mark_episode_watched(bid, eid)
                     ok += 1
                     uploaded.setdefault(int(bid), []).append(eid)
+                    attempted.add(eid)
                 except BangumiAuthError as e:
                     # 服务器不认 Token：剩下的每一条都会同样失败，别再打了
                     fail += 1
                     failed.setdefault(int(bid), []).append(eid)
+                    attempted.add(eid)
                     # 本条目**剩余未尝试**的集也算进"失败"名单：它们同样没传上去，
                     # 日志点名时不该漏掉（否则用户以为就那一集有问题）
                     rest = [int(x["bangumi_ep_id"]) for x in eps
-                            if int(x["bangumi_ep_id"]) != eid]
+                            if int(x["bangumi_ep_id"]) not in attempted]
                     if rest:
                         failed.setdefault(int(bid), []).extend(rest)
                     aborted = str(e)
@@ -710,18 +790,23 @@ class _UploadWorker(NamedThread):
                                 "剩余 %s 条未尝试（本地记录都还在，换好 Token 再点一次即可）",
                                 bid, ep.get("ep_index"), total - done - 1)
                     self.progress.emit(total, total)   # 让进度条走完，别停在半路
-                    self.finished_upload.emit(ok, fail, uploaded, failed, aborted)
+                    self.finished_upload.emit(ok, fail, uploaded, already,
+                                              already_times, failed, aborted)
                     return
                 except Exception as e:
                     fail += 1
                     failed.setdefault(int(bid), []).append(eid)
+                    attempted.add(eid)
                     log.warning("补传条目 %s 第 %s 集失败（本地记录已保留，可重试）: %s",
                                 bid, ep.get("ep_index"), e)
                 done += 1
                 self.progress.emit(done, total)
-        log.info("补传完成：成功 %s 条，失败 %s 条（涉及 %s 个条目）",
-                 ok, fail, len(uploaded) + len(failed))
-        self.finished_upload.emit(ok, fail, uploaded, failed, "")
+        n_already = sum(len(v) for v in already.values())
+        log.info("补传完成：成功 %s 条，已在 Bangumi %s 条（跳过），失败 %s 条"
+                 "（涉及 %s 个条目）",
+                 ok, n_already, fail, len(uploaded) + len(already) + len(failed))
+        self.finished_upload.emit(ok, fail, uploaded, already,
+                                  already_times, failed, "")
 
 
 class _ResolveUserWorker(NamedThread):
@@ -1197,6 +1282,8 @@ class InProgressBridge(QObject):
         那一处 ✓），再按传入的 `episode_id` 过滤。于是：
           - 某集在别处已经传过（不再待传）→ 这里自动排除 ✓，重复点不会重复 POST ✓
           - 上次失败的那些仍在待传清单里 → 再点一次就只补它们 ✓
+        真正执行时 `_UploadWorker` 还会**先 GET 核对远端**：网页端手动标过、
+        或上次 PATCH 已生效但响应超时的集，都不会再发一次（见类说明）。
 
         真正的 POST 在 `_UploadWorker` 线程里跑（条数多时要几秒），所以这里
         立刻返回统计、结果由 `message` 信号稍后报告。返回：
@@ -1204,7 +1291,6 @@ class InProgressBridge(QObject):
         """
         # 连点两次时，上一个 worker 可能已经跑完并被 deleteLater 销毁 ——
         # 此时 `isRunning()` 会抛 RuntimeError（C++ 对象已删），按"没在跑"处理。
-        # 同类坑见 cancel() 的说明。
         try:
             if self._upload_worker is not None and self._upload_worker.isRunning():
                 return {"ok": False, "pending": 0, "subjects": 0,
@@ -1263,8 +1349,9 @@ class InProgressBridge(QObject):
 
         **补什么**：`Database.pending_uploads()` 的**全部**结果 —— 就是
         「上传本地观看记录」小窗里会列出来的那些集（本地看过、有集号、
-        Bangumi 未标）。与手动上传共用同一判据，所以重复触发也不会重复
-        POST：传成功的会从待传清单里消失（见 `_UploadWorker` 的幂等说明）。
+        本地未确认同步）。与手动上传共用同一判据，所以重复触发也不会重复
+        POST：传成功的会从待传清单里消失；执行前 `_UploadWorker` 还会
+        核对远端，已标过的集不再发 PATCH（见其类说明）。
 
         **什么时候不补**：
           - `bangumi.auto_upload` 关着（用户明确只要手动）；
@@ -1291,8 +1378,7 @@ class InProgressBridge(QObject):
         if not getattr(self._api, "has_token", False):
             return
         # 连点两次时，上一个 worker 可能已经跑完并被 deleteLater 销毁 ——
-        # 此时 `isRunning()` 会抛 RuntimeError（C++ 对象已删），按"没在跑"处理
-        # （与 uploadEpisodes 同一坑）。
+        # 此时 `isRunning()` 会抛 RuntimeError（C++ 对象已删），按"没在跑"处理。
         try:
             if self._upload_worker is not None and self._upload_worker.isRunning():
                 self._schedule_auto_upload(AUTO_UPLOAD_BUSY_MS)
@@ -1387,31 +1473,59 @@ class InProgressBridge(QObject):
 
     def _on_upload_finished(self, ok: int, fail: int,
                             uploaded: dict | None = None,
+                            already: dict | None = None,
+                            already_times: dict | None = None,
                             failed: dict | None = None,
                             aborted: str = "") -> None:
         """补传结束：**先写回本地**，再让那些条目的集级记录重新同步一次。
 
+        `uploaded` = 本轮真正 PATCH 成功的集；`already` = 上传前核对发现
+        **远端已经是 type=2、跳过了 PATCH** 的集。两者都要写回
+        `watched_episodes` —— 后者的本地记录本来就是因为"上次响应丢了"
+        才缺失的，不写回就会一直留在待传清单里。
+
         **为什么必须写回**：补传成功后本地 `watched_episodes` 还没有这一集 ——
         动态页那行要等下一次集级同步才会多出 `bgm` 标记 ✗，用户刚点完「上传」
         却看不到变化，会以为没生效。这里直接 upsert（`watched_at` 取**上传
-        时刻**，与 Bangumi 网页一致），界面立刻就是对的 ✓；
+        时刻**，与 Bangumi 网页一致；`already` 的取**远端原始 updated_at**），
+        界面立刻就是对的 ✓；
         下一次同步会拉到同一集并覆盖，值一致 ✓
-        
+
 
         否则刚传上去的集要等下一次增量同步才会在动态页显示成 `bgm`
         （见 sync_candidates）—— 用户点了上传却看不到变化，会以为没生效。
         `touched` 由信号一起带过来：**不去读可能已被 deleteLater 销毁的 worker** ✗
         """
+        n_already = sum(len(v) for v in (already or {}).values())
+
         # ---- 1. 先把上传成功的集写回本地（动态页立刻显示 bgm 标记）----
         now = datetime.now().astimezone().isoformat(timespec="seconds")
-        rows = [dict(self._upload_meta.get(int(eid)), watched_at=now)
-                for ep_ids in (uploaded or {}).values()
-                for eid in ep_ids
-                if self._upload_meta.get(int(eid))]
+        # uploaded 的 watched_at = 上传时刻（与 Bangumi 网页一致）；
+        # already 的用**远端原始 updated_at**（随信号带回），没有才回退 now ——
+        # 否则"核对到其实早就标过"的集会被显示成刚刚看过。
+        rows: list[dict] = []
+        for ep_ids in (uploaded or {}).values():
+            for eid in ep_ids:
+                meta = self._upload_meta.get(int(eid))
+                if meta:
+                    rows.append(dict(meta, watched_at=now))
+        written = {int(r["bangumi_ep_id"]) for r in rows}
+        for bid, ep_ids in (already or {}).items():
+            times = (already_times or {}).get(int(bid)) or {}
+            for eid in ep_ids:
+                meta = self._upload_meta.get(int(eid))
+                if not meta or int(eid) in written:
+                    continue
+                rows.append(dict(meta,
+                                 watched_at=times.get(int(eid)) or now))
+                written.add(int(eid))
         if rows:
             try:
                 self._db.upsert_watched_episodes(rows)
-                log.info("已把 %s 条补传结果写回本地（动态页立刻可见）", len(rows))
+                log.info("已把 %s 条补传结果写回本地（动态页立刻可见）%s",
+                         len(rows),
+                         f"，其中 {n_already} 条远端已标过（跳过重复 PATCH）"
+                         if n_already else "")
             except Exception as e:
                 log.warning("写回本地失败（不影响上传，下次同步会补上）: %s", e)
 
@@ -1434,7 +1548,7 @@ class InProgressBridge(QObject):
         #
         # 顺带一提，它还会刷新 `updated_at`，把 `inprogress_cache_age()` 的 TTL
         # 一起往后推 —— **推迟**下一次从 Bangumi 拉全量的自我纠正，越帮越乱。
-        touched = set((uploaded or {}).keys())
+        touched = set((uploaded or {}).keys()) | set((already or {}).keys())
 
         # ---- 1c. 点名具体动漫----
         # 上传失败的条目**尤其**要点名：日志里只有 "成功 3 / 失败 2"
@@ -1443,6 +1557,10 @@ class InProgressBridge(QObject):
         ok_names = self._upload_subject_names(uploaded)
         if ok_names:
             log.info("补传成功 %s 条，涉及动漫：%s", ok, "、".join(ok_names))
+        already_names = self._upload_subject_names(already)
+        if already_names:
+            log.info("补传跳过 %s 条（远端已是 type=2），涉及动漫：%s",
+                     n_already, "、".join(already_names))
         fail_names = self._upload_subject_names(failed)
         if fail_names:
             log.info("补传失败 %s 条，涉及动漫：%s", fail, "、".join(fail_names))
@@ -1471,11 +1589,12 @@ class InProgressBridge(QObject):
         # 判定本身仍只在那一处（口径唯一）。
         try:
             sids: set[int] = set()
-            for ep_ids in (uploaded or {}).values():
-                for eid in (ep_ids or []):
-                    sid = (self._upload_meta.get(int(eid)) or {}).get("subject_id")
-                    if sid:
-                        sids.add(int(sid))
+            for group in (uploaded, already):
+                for ep_ids in (group or {}).values():
+                    for eid in (ep_ids or []):
+                        sid = (self._upload_meta.get(int(eid)) or {}).get("subject_id")
+                        if sid:
+                            sids.add(int(sid))
             if sids and self._upload_done_hook is not None:
                 self._upload_done_hook(sorted(sids))
         except Exception as e:          # pragma: no cover - 防御性
@@ -1498,11 +1617,20 @@ class InProgressBridge(QObject):
             who = f"（{'、'.join(fail_names)}）" if fail_names else ""
             # 自动上传开着时由下面的退避自动重试，别再劝用户手点
             tail = "（将自动重试）" if auto_on else "（可再点一次只补失败的）"
+            skipped = f"，已在 Bangumi {n_already} 条（跳过）" if n_already else ""
             self.message.emit(
-                f"补传完成：成功 {ok} 条，失败 {fail} 条{who}{tail}")
+                f"补传完成：成功 {ok} 条{skipped}，失败 {fail} 条{who}{tail}")
         else:
             who = f"（{'、'.join(ok_names)}）" if ok_names else ""
-            self.message.emit(f"补传完成：{ok} 条已同步到 Bangumi{who}")
+            if n_already and not ok:
+                # 全部都是"远端已标过"：这轮没有新写入，不要报成"已同步"
+                self.message.emit(
+                    f"补传完成：{n_already} 条已在 Bangumi，无需重复上传")
+            elif n_already:
+                self.message.emit(
+                    f"补传完成：新增 {ok} 条，{n_already} 条已在 Bangumi（跳过）{who}")
+            else:
+                self.message.emit(f"补传完成：{ok} 条已同步到 Bangumi{who}")
 
         # ---- 4. 有失败 → 按退避自己再来一次 ----
         #

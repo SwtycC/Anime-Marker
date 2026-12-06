@@ -2074,7 +2074,7 @@ class Database:
     def pending_uploads(
         self, subject_ids: Optional[list[int]] = None
     ) -> dict[int, list[dict]]:
-        """**本地看过、Bangumi 未标**的集。
+        """**本地看过、本地未确认同步**的集（实际是否已标由上传前 GET 核对）。
 
         返回 `{subject_id: [{episode_id, bangumi_ep_id, ep_index, ep_title}]}`
         （`episode_id` 是本地 `episodes.id` —— 小窗的勾选单位）。
@@ -2086,7 +2086,12 @@ class Database:
         判据三条件（缺一不可）：
             episodes.watched = 1        —— 本地确实看过
             episodes.bangumi_ep_id > 0  —— 有对应集号（没有就传不了）
-            watched_episodes 里没有该集 —— Bangumi 上还没标（幂等的依据）
+            watched_episodes 里没有该集 —— 本地未确认同步过
+
+        **第三条件只是候选判据，不等于"Bangumi 上确实没标"**：这张表只在
+        客户端收到成功响应后才写；上一次 PATCH 可能已生效但响应读超时。
+        真正发 PATCH 前，`_UploadWorker` 会 GET 远端逐集收藏再核一遍
+        （已经是 type=2 的集直接写回本表、不重复标记）。
         """
         where, params = "", []
         if subject_ids:
@@ -2180,12 +2185,12 @@ class Database:
     # 见 `InProgressBridge._on_upload_finished` 的 1b 说明。
 
     def watched_episode_ids(self, bangumi_id: int) -> set[int]:
-        """该条目在 **Bangumi 上已标记「看过」** 的集 ID 集合。
+        """该条目在**本地记录里**已标记「看过」的集 ID 集合。
 
-        用途：「上传」的**幂等判断** —— 只上传"本地看过但 Bangumi 上还没有"的集，
-        重复点按钮不会重复 POST；某几条失败后再点也只补那几条。
-        注意判据是"拉回来的集级记录"（`watched_episodes`），也就是 Bangumi
-        当前的真实状态，而不是本地标记 ✗。
+        **注意：这是本地缓存的 Bangumi 状态，不等于远端当前真相。**
+        客户端收到成功响应才会写 `watched_episodes`；上一次 PATCH 可能已
+        生效、但响应读超时。真正要重发写入前，`_UploadWorker` 会用
+        `GET /v0/users/-/collections/{bid}/episodes` 核对远端再决定。
         """
         with self._cursor() as cur:
             cur.execute(
