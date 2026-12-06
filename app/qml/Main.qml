@@ -475,6 +475,20 @@ ApplicationWindow {
         }
     }
 
+    // ============ 后台集标题补全的故障提示 ============
+    //
+    // 补全在后台按 2/5/10/20/30 分钟退避自动重试，原先失败时**只有日志**：
+    // 用户既不知道 Bangumi 连不上 / 服务端故障，也看不到软件还在重试。
+    // 后端已保证每次「连续故障」只发一次（见 EpisodeRefillBridge.networkFailed），
+    // 这里不需要再去重。琥珀色：不是用户点出来的错误，但必须让人知道
+    // 原因，否则只会觉得"集标题莫名其妙一直没补上"。
+    Connections {
+        target: typeof refill !== "undefined" && refill ? refill : null
+        function onNetworkFailed(text) {
+            banner.show(text, true)
+        }
+    }
+
     // ============ 删除确认对话框 ============
     //
     // 「删除」是不可逆操作，必须先确认。确认后：

@@ -107,6 +107,21 @@ def describe_connection_error(exc: Exception) -> str:
         return "拿到 502 响应（网关错误）"
     if "reset" in low or "aborted" in low or "eof occurred" in low:
         return "连接被重置（疑似被网络阻断）"
+    # **读超时 ≠ 连接超时**。urllib3 的读超时信息形如
+    #     Read timed out. (read timeout=3.0)
+    # 它说明 **TCP 已建立、请求已发出**，只是对端迟迟不回数据 ——
+    # 这与"连不上"（DNS 污染 / SNI 阻断 / 节点不通）处置方向相反：
+    # 链路是通的，更可能是 Bangumi 服务端慢/故障，或代理接住了
+    # CONNECT 却没往下转发。
+    m = re.search(r"read timeout=([\d.]+)", text, re.I)
+    if m or "read timed out" in low or "readtimeout" in low:
+        waited = f" {float(m.group(1)):g} 秒内" if m else "超时时间内"
+        return (f"服务器无响应（连接已建立，但{waited}没有返回数据）"
+                "—— 可能是 Bangumi 服务繁忙/故障，也可能是代理节点卡住")
+    # 连接超时：TCP 都没建起来，才属于"被阻断 / 节点不通"。
+    if "connect timeout" in low or ("connection to" in low
+                                    and "timed out" in low):
+        return "连接超时（无法建立连接）—— 疑似被网络阻断或代理节点不通"
     if "timed out" in low or "timeout" in low:
         return "连接超时（疑似被阻断或节点不通）"
     if "ssl" in low or "certificate" in low:

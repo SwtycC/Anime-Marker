@@ -14,6 +14,9 @@
       反复重试（Token 不改，重试一万次也是 401）；
     - 单部意外异常：记日志、继续下一部，最后报 `ERR_OTHER`。
 
+返回值里的**失败原因**（`detail`）是给界面弹提示用的：后台补全失败
+原先只进日志，用户完全不知道"Bangumi 连不上 / 服务端故障"。
+
 线程模型：`EpisodeRefillWorker` 是 QThread，由 `bridges/refill.py`
 调度；`refill_batch` / `refill_subject_episode_meta` 是纯函数，方便
 脱离 Qt 直接验证。
@@ -122,8 +125,11 @@ def refill_batch(
     *,
     on_progress: Optional[Callable[[int, int], None]] = None,
     stop: Optional[Callable[[], bool]] = None,
-) -> tuple[int, int, str]:
-    """批量补全，返回 `(回填条数, 涉及条目数, 失败类型)`。
+) -> tuple[int, int, str, str]:
+    """批量补全，返回 `(回填条数, 涉及条目数, 失败类型, 失败原因)`。
+
+    失败原因已由 `bangumi_api` 翻译成可读文字（如"服务器无响应……"），
+    界面直接拿去弹提示；没有失败时为空串。
 
     `on_progress(已完成, 总数)` 每处理完一个条目回调一次；
     `stop()` 返回真时在**下一条**开始前退出（正在飞的请求无法打断）。
@@ -137,17 +143,17 @@ def refill_batch(
     for i, sid in enumerate(ids):
         if stop is not None and stop():
             log.info("集标题补全被中止（已处理 %s/%s 部）", i, total)
-            return filled, touched, ERR_NONE
+            return filled, touched, ERR_NONE, ""
         try:
             n = refill_subject_episode_meta(db, api, sid)
         except BangumiAuthError as e:
             log.warning("集标题补全中止：Token 过期或无效（已补 %s 条）：%s",
                         filled, e)
-            return filled, touched, ERR_AUTH
+            return filled, touched, ERR_AUTH, str(e)
         except BangumiError as e:
             log.warning("集标题补全中止：网络请求失败（已补 %s 条）：%s",
                         filled, e)
-            return filled, touched, ERR_NETWORK
+            return filled, touched, ERR_NETWORK, str(e)
         except Exception:
             # 单部失败不该拖垮整批：继续下一部，最后报 ERR_OTHER
             log.exception("补全集标题异常 subject_id=%s", sid)
@@ -159,17 +165,19 @@ def refill_batch(
         if on_progress is not None:
             on_progress(i + 1, total)
 
-    return filled, touched, (ERR_OTHER if other_error else ERR_NONE)
+    return filled, touched, (ERR_OTHER if other_error else ERR_NONE), ""
 
 
 class EpisodeRefillWorker(NamedThread):
     """后台补全（QML 主线程只收信号）。
 
-    `done` 的第三个参数是失败类型，调度器据此决定"退避重试 / 暂停"。
+    `done` 的第三个参数是失败类型（调度器据此决定"退避重试 / 暂停"），
+    第四个是可展示给用户的失败原因。
     """
 
     progress = Signal(int, int)         # 已完成, 总数
-    done = Signal(int, int, str)        # 回填条数, 涉及条目数, 失败类型
+    #: 回填条数, 涉及条目数, 失败类型, 失败原因（可读文字，无失败时为空串）
+    done = Signal(int, int, str, str)
 
     def __init__(
         self,
@@ -183,11 +191,11 @@ class EpisodeRefillWorker(NamedThread):
         self._subject_ids = subject_ids
 
     def run(self) -> None:
-        filled, touched, error = refill_batch(
+        filled, touched, error, detail = refill_batch(
             self._db,
             self._api,
             self._subject_ids,
             on_progress=self.progress.emit,
             stop=self.isInterruptionRequested,
         )
-        self.done.emit(filled, touched, error)
+        self.done.emit(filled, touched, error, detail)

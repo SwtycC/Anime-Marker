@@ -47,6 +47,11 @@ class EpisodeRefillBridge(QObject):
     runningChanged = Signal()
     #: 一批补全结束：(回填条数, 涉及条目数)。供日志/状态栏使用。
     finished = Signal(int, int)
+    #: 后台补全遇到网络 / 服务端故障，参数是可直接展示的原因。
+    #:
+    #: **每次"连续故障"只发一次**：补全失败后会按 2/5/10/20/30 分钟退避
+    #: 重试，每次都弹提示会变成刷屏。成功一批后重置，下次再故障才会再报。
+    networkFailed = Signal(str)
 
     #: 启动补偿回调的兜底延迟：正常情况下 `kick_after_startup` 在补偿那趟
     #: 结束（约 2 秒后）就触发；这里只防"回调没注入 / 补偿方法抛异常"时
@@ -74,6 +79,8 @@ class EpisodeRefillBridge(QObject):
         self._running = False
         #: 连续网络失败的次数（决定退避档位；成功一批就归零）
         self._retry_index = 0
+        #: 本轮连续故障是否已经弹过提示（见 networkFailed 的说明）
+        self._network_announced = False
         #: 「扫描是否正在进行」的查询回调（QmlApp 注入）
         self._scan_busy = None
         #: 补完之后的通知（QmlApp 注入，让已打开的详情页重取集数）
@@ -204,7 +211,8 @@ class EpisodeRefillBridge(QObject):
     def _on_progress(self, done: int, total: int) -> None:
         log.debug("集标题补全进度：%s/%s", done, total)
 
-    def _on_done(self, filled: int, subjects: int, error: str) -> None:
+    def _on_done(self, filled: int, subjects: int, error: str,
+                 detail: str = "") -> None:
         self._set_running(False)
         if filled:
             log.info("集标题补全完成：回填 %s 条（涉及 %s 部）", filled, subjects)
@@ -223,6 +231,12 @@ class EpisodeRefillBridge(QObject):
             self._retry_index += 1
             log.info("集标题补全遇到网络错误，%s 秒后重试",
                      delay // 1000)
+            # 原因直接用 bangumi_api 翻译好的文字。
+            if not self._network_announced:
+                self._network_announced = True
+                self.networkFailed.emit(
+                    (detail or "网络请求失败")
+                    + " —— 集标题补全将自动重试")
             self._schedule(delay, replace=True)
         elif error == ERR_AUTH:
             # Token 失效：自动重试没有意义，等「配置保存」来唤醒
@@ -230,6 +244,8 @@ class EpisodeRefillBridge(QObject):
                         "（改好 Token 后会自动重试）")
         else:
             self._retry_index = 0
+            # 成功一批后解除"已提醒"，下次故障重新弹
+            self._network_announced = False
 
     # ---------- 退出 ----------
     def wait_worker(self, ms: int = 7000) -> None:

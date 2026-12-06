@@ -617,6 +617,9 @@ class QmlApp:
         ctx.setContextProperty("matcher", self.match_bridge)
         ctx.setContextProperty("inprogress", self.inprogress_bridge)
         ctx.setContextProperty("rss", self.rss_bridge)
+        # 集标题补全本来完全在后台（只在日志里退避重试），把桥暴露给
+        # QML 只为一件事：网络/服务端故障时能在界面上告诉用户。
+        ctx.setContextProperty("refill", self.refill_bridge)
         ctx.setContextProperty("appMenu", self.app_menu_bridge)
 
         # ---- 加载主界面 ----
