@@ -423,6 +423,10 @@ Item {
         // FontBridge.apply_saved() 遍历窗口改 font.family（立即生效，
         // 不是重启生效）。用户上传的字体族名同样存这里。
         v["ui.font_family"] = root.getValue("ui.font_family", "")
+        // 重复打开行为（单实例）：第二个进程读盘决定，保存后立即生效。
+        v["ui.relaunch_behavior"] =
+            String(root.getValue("ui.relaunch_behavior", "focus")) === "second"
+            ? "second" : "focus"
         return v
     }
 
@@ -659,7 +663,7 @@ Item {
                 SectionHeader {
                     width: parent.width
                     title: "界面"
-                    hint: "外观模式与主题色立即生效；字体与海报宽度改完点「保存」后生效"
+                    hint: "外观模式与主题色立即生效；字体、海报宽度与重复打开行为改完点「保存」后生效"
                 }
 
                 FormRow {
@@ -758,6 +762,39 @@ Item {
                             text: "（点「保存」后立即重排）"
                             color: Theme.textTertiary
                             font.pixelSize: Theme.fontXs
+                        }
+                    }
+                }
+
+                // 重复打开（单实例）：由第二个进程读盘决定，见
+                // utils/single_instance.py 与 [ui] relaunch_behavior。
+                FormRow {
+                    width: parent.width
+                    label: "重复打开"
+                    hint: "软件已经在运行时，再次双击图标或从开始菜单打开：\n\n"
+                          + "• 切回窗口：把已有窗口恢复到最上方（推荐）；\n"
+                          + "• 允许双开：再启动一份完整实例（不限份数），"
+                          + "两个窗口独立运行。\n\n"
+                          + "两份实例共用同一个数据库，RSS 轮询、播放监控与"
+                          + "自动上传也会各跑一份，非必要不建议同时开。\n\n"
+                          + "修改后点「保存」，下一次重复打开时立即生效"
+                          + "（不需要重启）。"
+                    SegmentedControl {
+                        id: relaunchBehaviorSeg
+                        objectName: "relaunchBehaviorSeg"
+                        options: [
+                            { "label": "切回窗口", "value": "focus" },
+                            { "label": "允许双开", "value": "second" }
+                        ]
+                        // 非法/旧值（例如已移除的 notify / silent）一律显示为 focus
+                        currentValue: String(
+                            root.getValue("ui.relaunch_behavior", "focus"))
+                            === "second" ? "second" : "focus"
+                        onSelected: function (value) {
+                            // 只改内存里的待保存值；点「保存」才写盘
+                            // （与字体、海报宽度同一语义）。
+                            root.setValue("ui.relaunch_behavior",
+                                          String(value))
                         }
                     }
                 }

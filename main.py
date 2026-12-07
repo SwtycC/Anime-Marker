@@ -1,6 +1,7 @@
 """Anime Marker 程序入口（QML 界面）。
 
 启动顺序：
+0. 单实例检查
 1. 配置日志（必须在所有 logging.getLogger() 之前）
 2. QApplication（QML 也需要 QApplication，不是 QGuiApplication）
 3. 加载配置
@@ -26,16 +27,23 @@ def _force_basic_controls_style() -> None:
     os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 
-# 顺序关键：先设风格，再导入应用模块
+# 顺序关键：先设风格，再导入应用模块（模块导入在 main() 内）
 _force_basic_controls_style()
-
-from app.core.config import Config  # noqa: E402
-from app.qml_app import QmlApp  # noqa: E402
-from app.utils.logger import setup_logging  # noqa: E402
-from app.utils.paths import app_data_dir  # noqa: E402
 
 
 def main() -> int:
+    # 0. 单实例：已有实例时按设置聚焦/提示后直接退出，不导入业务模块
+    from app.utils.single_instance import acquire_single_instance
+
+    if not acquire_single_instance():
+        return 0
+
+    # 以下导入故意放在单实例检查之后
+    from app.core.config import Config
+    from app.qml_app import QmlApp
+    from app.utils.logger import setup_logging
+    from app.utils.paths import app_data_dir
+
     # 1. 日志（必须在任何 logging.getLogger() 之前）
     setup_logging(app_data_dir() / "logs")
 
