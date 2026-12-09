@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 
@@ -46,6 +47,12 @@ def main() -> int:
 
     # 1. 日志（必须在任何 logging.getLogger() 之前）
     setup_logging(app_data_dir() / "logs")
+
+    # 1.1 版本号：排障时第一件事就是确认用户跑的是哪个版本。
+    # 放在日志初始化之后、其它模块产生日志之前，保证它是日志的第一行。
+    from app import __version__
+
+    logging.getLogger("main").info("Anime Marker v%s 启动", __version__)
 
     # 2. 配置（首次运行会按 DEFAULTS 生成 config.ini）
     config = Config()
