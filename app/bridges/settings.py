@@ -38,6 +38,7 @@ ALLOWED_KEYS = {
     "launcher.player_start_delay", "launcher.fullscreen_settle",
     # 监控
     "monitor.poll_interval", "monitor.trigger_threshold", "monitor.title_regex",
+    "monitor.exit_player_on_trigger",
     # 扫描与匹配
     "scanner.accept_score", "scanner.accept_gap", "scanner.ep_align_order",
     "scanner.extra_show", "scanner.extra_numbering",
@@ -77,6 +78,7 @@ FALLBACKS: dict[str, str] = {
     "launcher.fullscreen_settle": "3.0",
     "monitor.poll_interval": "3",
     "monitor.trigger_threshold": "0.90",
+    "monitor.exit_player_on_trigger": "false",
     # （季数识别 / 多季展示已移除，见 ALLOWED_KEYS 处的说明）
     "scanner.accept_score": "60",
     "scanner.accept_gap": "30",

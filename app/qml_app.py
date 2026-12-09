@@ -23,6 +23,9 @@ from PySide6.QtGui import QIcon
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWidgets import QApplication
 
+import win32con
+import win32gui
+
 from app import USER_AGENT, __version__
 from app.bridges import (
     AppMenuBridge, EpisodeRefillBridge, FontBridge, InProgressBridge,
@@ -152,6 +155,8 @@ class QmlApp:
         # 那会**重建海报墙的全部卡片**。
         # 播放结束是个高频动作，绝不能挂上那样的代价。
         self.player_bridge.playbackStopped.connect(self._on_playback_stopped)
+        # 达到阈值且设置要求「退出播放器」时，把主窗口提到最前。
+        self.player_bridge.raiseRequested.connect(self._on_player_raise_requested)
         self.match_bridge = MatchBridge(self.db, self.api)
         self.inprogress_bridge = InProgressBridge(self.db, self.config, self.api)
         # 收藏列表拉取完成后，让 QML 侧的 library.inProgress 重新取数，
@@ -303,6 +308,37 @@ class QmlApp:
         """
         self.refill_bridge.kick_after_startup()
         self.inprogress_bridge.kickAutoUpload()
+
+    @Slot()
+    def _on_player_raise_requested(self) -> None:
+        """把主窗口提到最前（达到阈值、按设置退出播放器后调用）。
+
+        达到阈值时播放器往往仍在前台，Windows 会拒绝非前台进程的
+        `SetForegroundWindow`（静默失败）。先 `BringWindowToTop` 把本窗口
+        放到 z 序最上方 —— 即使抢不到焦点，播放器一关，用户看到的就是
+        本软件，与单实例「重复打开 → 聚焦」用的是同一套做法。
+
+        窗口被最小化时先还原，否则置顶的仍是任务栏里那个缩略图。
+        """
+        win = self.window
+        if win is None:
+            return
+        hwnd = 0
+        try:
+            hwnd = int(win.winId())
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            win32gui.BringWindowToTop(hwnd)
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception as e:          # pragma: no cover - 防御性
+            # win32 这一步失败（例如前台锁拒绝）不阻断后面的 Qt 激活
+            log.debug("win32 置前失败（继续尝试 Qt 激活）：%s", e)
+        try:
+            # Qt 自己的激活再兜一层（也能处理最小化之外的窗口状态）
+            win.requestActivate()
+            log.info("达到阈值：已将主窗口提到最前（hwnd=%s）", hwnd)
+        except Exception as e:          # pragma: no cover - 防御性
+            log.warning("把主窗口提到最前失败：%s", e)
 
     @Slot(int)
     def _on_playback_stopped(self, subject_id: int) -> None:

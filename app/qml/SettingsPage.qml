@@ -376,6 +376,7 @@ Item {
         // 监控
         v["monitor.poll_interval"] = pollIntervalField.value
         v["monitor.trigger_threshold"] = thresholdField.value
+        v["monitor.exit_player_on_trigger"] = exitPlayerOnTriggerBox.checked
         // 扫描
         // 季数识别 / 多季展示**不再由界面提供**（改为固定方案，写在代码里），
         // 因此不参与 collect —— 否则这里引用已删除的控件会直接报错。
@@ -1209,6 +1210,17 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "触发阈值"
+                    hint: "「触发阈值」是做什么的？\n\n"
+                          + "播放进度达到这个比例时，自动把当前这一集标记为"
+                          + "「看过」（并同步到 Bangumi，见上方「自动上传」）。"
+                          + "默认值 0.90 表示看到 90% 就算看完，可按需调整。\n\n"
+                          + "为什么不是 100%：\n"
+                          + "片尾曲、下集预告往往还占几分钟，等真正播完会"
+                          + "错过「看到最后一刻」这种情况；而设成 0.9 左右时，"
+                          + "通常已经越过正片。越接近 1.0 判定越严格。\n\n"
+                          + "暂停在结尾不算：\n"
+                          + "只有播放位置仍在向前推进才算达成；暂停不动、"
+                          + "或者把进度条拖到结尾只跳一次，都不会触发。"
                     NumberStepper {
                         id: thresholdField
                         objectName: "thresholdField"
@@ -1218,6 +1230,24 @@ Item {
                         step: 0.05
                         decimals: 2
                         // 不写死宽度：与「全屏后等待」「轮询间隔」保持同宽
+                    }
+                }
+
+                FormRow {
+                    width: parent.width
+                    label: "达到阈值后"
+                    hint: "开启后，进度达到「触发阈值」时会：\n\n"
+                          + "① 自动标记本集看过（照常）；\n"
+                          + "② 关闭 PotPlayer（等同于点它的 ×，会正常收尾）；\n"
+                          + "③ 把本软件提到最前，接着挑下一集。\n\n"
+                          + "默认关闭：到达阈值但还想把片尾看完很常见，"
+                          + "关掉播放器应由你决定。"
+                    CheckBoxLine {
+                        id: exitPlayerOnTriggerBox
+                        objectName: "exitPlayerOnTriggerBox"
+                        checked: root.getBool(
+                            "monitor.exit_player_on_trigger", false)
+                        text: "退出播放器并把本软件显示到最前"
                     }
                 }
             }

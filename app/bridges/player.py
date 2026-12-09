@@ -23,12 +23,15 @@ from typing import Optional
 from PySide6.QtCore import (Q_ARG, QMetaObject, QObject, Property, QRunnable,
                             Qt, QThreadPool, Signal, Slot)
 
+import win32con
+import win32gui
+
 from app.core.bangumi_api import BangumiClient
 from app.core.config import Config
 from app.core.database import Database, Episode
 from app.core import player_profiles
 from app.core.launcher import LauncherError, PlayerLauncher
-from app.core.monitor import ProgressMonitor
+from app.core.monitor import ProgressMonitor, find_potplayer_hwnd
 
 log = logging.getLogger(__name__)
 
@@ -115,6 +118,11 @@ class PlayerBridge(QObject):
     #: 那一行就该重算。只发一个无参信号，QML 侧也能整体重取，但带上 id
     #: 便于日志说明"刷的是哪一部"，也方便将来做"只刷这一行"的优化。
     playbackStopped = Signal(int)
+    #: 达到阈值、按设置退出播放器后，请求把**主窗口**提到最前。
+    #:
+    #: 由 `QmlApp` 接住并操作真实窗口 —— `PlayerBridge` 不该认识 QML 窗口，
+    #: 这样它也能被单独测试（发信号即可验证）。
+    raiseRequested = Signal()
 
     def __init__(
         self,
@@ -482,15 +490,30 @@ class PlayerBridge(QObject):
     def _on_watched(self, episode_id: int) -> None:
         self.watched.emit(episode_id)
         self.message.emit(f"已自动标记看过：{self._playing_title}")
+        # 到达阈值后的可选动作（设置页「达到阈值后：退出播放器」）。
+        # 读配置而不是缓存：设置保存后立即生效，不用重启。
+        if self._config.getbool("monitor", "exit_player_on_trigger", False):
+            self._exit_player_and_raise()
+
+    def _exit_player_and_raise(self) -> None:
+        """关掉 PotPlayer，并请求把主窗口提到最前（达到阈值时调用）。
+
+        找不到播放器窗口时**仍然提窗口**：此时多半是用户已经手动关掉了
+        播放器，本软件本来就该回到前面。
+        """
+        hwnd = find_potplayer_hwnd()
+        if hwnd is None:
+            log.info("达到阈值，但未找到 PotPlayer 窗口，跳过关闭播放器")
+        else:
+            try:
+                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                log.info("达到阈值，已请求关闭 PotPlayer（hwnd=%s）", hwnd)
+            except Exception as e:      # pragma: no cover - 防御性
+                log.warning("关闭 PotPlayer 失败（hwnd=%s）：%s", hwnd, e)
+        self.raiseRequested.emit()
 
     def _on_monitor_stopped(self) -> None:
         """播放结束（监控停止）→ 通知界面刷新该条目的进度。
-
-        **为什么这里还要再刷一次**：`watched` 信号只在"达到阈值、自动标记"的那一刻发，
-        而那时候**进度条往往还没走到头**（用户可能看了 91% 就关掉、
-        也可能一直看到结束）。等到监控停止才发一次，覆盖的是"这次观看
-        真正结束"这个时点，界面上的"已看 N 集" 与在看页进度条才不会
-        停在旧值上、非要用户切页才更新。
 
         `subject_id` 取 `self._playing_subject_id` —— 它在播放开始时缓存
         （见 `_on_launch_finished`）。0 表示拿不到（罕见），界面收到 0 时
