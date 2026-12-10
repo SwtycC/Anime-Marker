@@ -233,6 +233,9 @@ __marimo__/
 .dsh/
 dsh/
 
+# CodeBuddy
+.codebuddy
+
 # 文件
 技术文档.md
 docs/BUILD.md

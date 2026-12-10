@@ -10,7 +10,7 @@
 入口：`python main.py`（`run_qml.py` 为兼容转发）。
 """
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 # Bangumi API 要求的 User-Agent。
 #
@@ -20,11 +20,6 @@ __version__ = "1.1.1"
 #   - **明确点名禁止** `Bangumi/1.0` 这种"应用名 + 版本号"的写法，
 #     以及各种请求库的默认 UA（可能被直接禁用）。
 # 形状：`<开发者ID>/<应用名>/<版本> (<项目主页>)`
-#
-# 早期我们发的是 `AnimeMarker/1.0 (https://github.com/yourname/anime-marker)`：
-# 既没有开发者 ID（就是被点名的那种），项目主页还是 `yourname` 占位符（404）。
-# 现在统一从这里取，避免三处（config 默认值 / BangumiClient 默认值 / 配置面板兜底）
-# 各写一份又漂移。
 USER_AGENT = (
     f"SwtycC/Anime-Marker/{__version__} "
     "(https://github.com/SwtycC/Anime-Marker)"
