@@ -16,35 +16,18 @@ a = Analysis(
     binaries=[],
     datas=[
         ('resources/icons', 'resources/icons'),
-        # 应用图标（EXE 图标 + 运行时窗口/任务栏图标）。
-        # 由 resources/icons/logo.svg 渲染的 16/24/32/48/64/128/256 多尺寸 ICO：
-        #   - 打包时给 EXE(icon=) 用；
-        #   - 运行时由 QmlApp 调 resource_path("app.ico") 设置窗口图标。
-        # 它在 resources/ 根下、不在 icons/ 里，必须单列。
+        # 应用图标（EXE 图标 + 运行时窗口/任务栏图标）。它在 resources 根下、
+        # 不在 icons/ 里，必须单列。
         ('resources/app.ico', 'resources'),
-        # 海报圆角遮罩（PosterCard 用它把封面裁成"上圆下直"）。
-        # **必须单列**：它不在 resources/icons 里，而是在 resources/ 根下，
-        # 上面的目录条目覆盖不到。漏了它 → 打包后封面四角全变直角
-        # （MultiEffect 拿不到遮罩 → 遮罩失效），开发态却看不出问题。
-        # 由 paths.resource_path("poster_mask.png") 读取。
+        # 海报圆角遮罩。MultiEffect 靠它把封面裁成"上圆下直"，漏了四角变直角。
         ('resources/poster_mask.png', 'resources'),
         # 离线帮助页（状态栏「更多 → 帮助」用系统浏览器打开）。
-        # 与 poster_mask 同理必须单列 —— 它在 resources/ 根下，不在
-        # icons 目录里。由 paths.resource_path("help.html") 读取，
-        # 缺了的话那一项会提示"帮助文档缺失"。
         ('resources/help.html', 'resources'),
-        # 内置字体（设置页「字体」下拉里的「霞鹜文楷 GB 轻便版」）。
-        # 由 paths.resource_path("fonts/...") 读取；漏打包时程序仍可用，
-        # 只是下拉菜单里少了内置字体（FontBridge 会记一条警告）。
+        # 内置字体（设置页「字体」下拉）。漏了只是少一项，不报错。
         ('resources/fonts', 'resources/fonts'),
-        # QML 界面文件：映射到 _MEIPASS/qml，与 paths.qml_dir() 的契约一致。
-        # .qml 是运行时加载的，PyInstaller 静态分析发现不了，必须显式打包。
+        # QML 界面。.qml 运行时加载，静态分析发现不了，必须显式打包。
         ('app/qml', 'qml'),
-        # 许可证：PySide6 是 LGPL-3.0，分发二进制时必须随附许可信息与全文；
-        # MIT / Apache / BSD 等也要求保留各自的版权声明。
-        # THIRD_PARTY_LICENSES.md 是"哪个依赖用哪个许可证"的索引，
-        # licenses/ 是各许可证原文 —— 两者缺一不可，都必须存在，
-        # 否则 PyInstaller 会因 datas 源文件缺失直接报错终止。
+        # 许可证索引与全文。PySide6 是 LGPL-3.0，分发二进制必须随附。
         ('LICENSE', '.'),
         ('THIRD_PARTY_LICENSES.md', '.'),
         ('licenses', 'licenses'),
@@ -65,12 +48,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    # 排除其它 Qt 绑定：Conda 环境里常同时装着 PyQt5，
-    # PyInstaller 会为它跑 hook，然后因为"多个 Qt 绑定"直接中止打包。
-    # 本项目只用 PySide6，显式排除即可。
-    #
-    # 后面几项是**体积裁剪**（模块层面）：conda 环境里 numpy/Tcl-Tk 会被
-    # 其它包的 hook 顺带拉进来，本项目一行都没用过（见下方 _PRUNE_PREFIXES）。
+    # 排除其它 Qt 绑定：Conda 里常同时装着 PyQt5，PyInstaller 会因"多个 Qt 绑定"
+    # 直接中止打包。其余是体积裁剪：conda 的 hook 会顺带拉进 numpy/Tcl-Tk。
     excludes=[
         'PyQt5',
         'PyQt6',
@@ -96,12 +75,7 @@ a = Analysis(
 )
 
 # ---------------------------------------------------------------------------
-# 体积裁剪（二进制 / 数据层面）
-#
-# 这里按**打包目标路径前缀**过滤 Analysis 的TOC —— 打包时就不再复制，源文件一行不动。
-#
-# 只按前缀匹配，Qt 升级后多出来的同名变体（如 Qt6WebEngineQuick*）也能
-# 一并覆盖。
+# 体积裁剪：按目标路径前缀过滤 TOC，打包时不再复制，源文件一行不动。
 _PRUNE_PREFIXES = (
     # conda 数学库 / OpenMP / MPI
     'mkl', 'libiomp', 'omptarget', 'msmpi', 'tbb',
@@ -116,6 +90,15 @@ _PRUNE_PREFIXES = (
     'pyside6/qml/qtwebengine', 'pyside6/qml/qtwebchannel',
     'pyside6/qml/qtwebsockets', 'pyside6/qml/qttest',
     'pyside6/qml/qmltime',
+    # 未使用的 Controls 样式。保留 Basic 与 Material（impl/ 和根级 qmldir 二者
+    # 共享，不能删）；每个样式目录含 QML 与 *styleplugin.dll，一并去掉。
+    'pyside6/qml/qtquick/controls/fluentwinui3',
+    'pyside6/qml/qtquick/controls/fusion',
+    'pyside6/qml/qtquick/controls/imagine',
+    'pyside6/qml/qtquick/controls/universal',
+    'pyside6/qml/qtquick/controls/windows',
+    # Qt Designer 设计态资源，运行时不加载。
+    'pyside6/qml/qtquick/controls/designer',
 )
 
 
@@ -146,15 +129,16 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    # 关闭 UPX：压缩后的 DLL 启动要先解压，拖慢冷启动且易被误报；
+    # 本机没装 UPX 时它是静默跳过，显式关掉避免换机器后回退。
+    upx=False,
     console=False,            # GUI 应用，不开控制台
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    # 应用图标：resources/app.ico（由 resources/icons/logo.svg 渲染，
-    # 含 16/24/32/48/64/128/256 七种尺寸）。
+    # 应用图标（多尺寸 ICO，与 datas 里那份是同一文件）。
     icon='resources/app.ico',
 )
 
@@ -164,7 +148,6 @@ coll = COLLECT(
     a.zipfiles,
     a.datas,
     strip=False,
-    upx=True,
-    upx_exclude=[],
+    upx=False,                # 与 EXE 保持一致，理由见上。
     name='AnimeMarker',
 )
