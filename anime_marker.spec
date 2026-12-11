@@ -8,7 +8,69 @@
 产物：dist/AnimeMarker/AnimeMarker.exe + 依赖目录
 """
 
+import os
+import re
+
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo,
+    StringFileInfo,
+    StringStruct,
+    StringTable,
+    VarFileInfo,
+    VarStruct,
+    VSVersionInfo,
+)
+
 block_cipher = None
+
+
+def _read_app_version():
+    """版本号唯一源头是 app/__init__.py；不 import，避免副作用。"""
+    init_py = os.path.join(SPECPATH, 'app', '__init__.py')
+    with open(init_py, encoding='utf-8') as fp:
+        match = re.search(
+            r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]\s*$', fp.read(), re.M
+        )
+    if match is None:
+        raise SystemExit(f'[spec] 从 {init_py} 读取 __version__ 失败')
+    return match.group(1)
+
+
+_app_version = _read_app_version()
+try:
+    _version_quad = tuple(int(part) for part in _app_version.split('.'))
+except ValueError:
+    raise SystemExit(f'[spec] __version__ 必须是纯数字点分（当前：{_app_version}）')
+_version_quad = (_version_quad + (0, 0, 0, 0))[:4]
+
+# 不落 version_info.txt，避免过期构建中间物。
+version_info = VSVersionInfo(
+    ffi=FixedFileInfo(
+        filevers=_version_quad,
+        prodvers=_version_quad,
+        mask=0x3F,
+        flags=0x0,
+        OS=0x40004,       # VOS_NT_WINDOWS32
+        fileType=0x1,     # VFT_APP
+        subtype=0x0,
+        date=(0, 0),
+    ),
+    kids=[
+        StringFileInfo([
+            StringTable('040904B0', [  # en-US, Unicode；值本身可以是中文
+                StringStruct('CompanyName', 'SwtycC'),
+                StringStruct('FileDescription', 'Anime Marker'),
+                StringStruct('FileVersion', '.'.join(map(str, _version_quad))),
+                StringStruct('InternalName', 'AnimeMarker'),
+                StringStruct('LegalCopyright', 'Copyright © 2026 SwtycC, MIT License'),
+                StringStruct('OriginalFilename', 'AnimeMarker.exe'),
+                StringStruct('ProductName', 'Anime Marker'),
+                StringStruct('ProductVersion', _app_version),
+            ]),
+        ]),
+        VarFileInfo([VarStruct('Translation', [1033, 1200])]),
+    ],
+)
 
 a = Analysis(
     ['main.py'],
@@ -140,6 +202,8 @@ exe = EXE(
     entitlements_file=None,
     # 应用图标（多尺寸 ICO，与 datas 里那份是同一文件）。
     icon='resources/app.ico',
+    # 属性页字段，见文件头的 version_info。
+    version=version_info,
 )
 
 coll = COLLECT(

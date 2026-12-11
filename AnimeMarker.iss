@@ -4,8 +4,12 @@
 ; NOTE: 本文件必须保存为 UTF-8 **带 BOM**，否则 Inno 按 ANSI 读取，中文会变乱码。
 
 #define MyAppName "Anime Marker"
-; 必须与 app/__init__.py 的 __version__ 保持一致（状态栏 / 关于对话框都读它）。
-#define MyAppVersion "1.1.2"
+; 版本号唯一源头：app/__init__.py（先打包 exe）。
+#define MyAppVersion GetFileProductVersionString(AddBackslash(SourcePath) + "dist\AnimeMarker\AnimeMarker.exe")
+; 空串 = 旧 exe 无版本资源，中止而非打出空版本安装包。
+#if MyAppVersion == ""
+  #error 未读取到版本号，请先运行 PyInstaller 打包
+#endif
 #define MyAppPublisher "SwtycC"
 #define MyAppURL "https://github.com/SwtycC/Anime-Marker"
 #define MyAppExeName "AnimeMarker.exe"
