@@ -1225,10 +1225,10 @@ Item {
                         id: thresholdField
                         objectName: "thresholdField"
                         value: root.getFloat("monitor.trigger_threshold", 0.90)
-                        minimum: 0.5
+                        minimum: 0
                         maximum: 1.0
-                        step: 0.05
-                        decimals: 2
+                        step: 0.01
+                        decimals: 3
                         // 不写死宽度：与「全屏后等待」「轮询间隔」保持同宽
                     }
                 }

@@ -22,10 +22,18 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from app.utils.paths import config_path
+from app.utils.paths import config_path, is_frozen
 
-#: 互斥体名（`Local\` = 当前登录会话）
-MUTEX_NAME = "Local\\AnimeMarker.SingleInstance"
+#: 互斥体名（`Local\` = 当前登录会话）。
+#:
+#: **开发态加 `.Dev` 后缀**：否则源码运行与安装版共用同一个互斥体 ——
+#: 开着安装版时再启动开发版，会被判成"重复打开"，把安装版窗口提到最前
+#: 后自己直接退出，开发时根本没法两个一起跑。
+#:
+#: 打包态必须保持原值（不带后缀），否则已安装的旧版本认不出新实例，
+#: 会出现两份同时运行。
+_BASE_MUTEX_NAME = "Local\\AnimeMarker.SingleInstance"
+MUTEX_NAME = _BASE_MUTEX_NAME if is_frozen() else _BASE_MUTEX_NAME + ".Dev"
 
 #: 主窗口标题（Main.qml 的 `title`；改标题时这里必须同步）
 WINDOW_TITLE = "Anime Marker"
@@ -45,6 +53,7 @@ ENV_ALLOW_MULTI = "ANIME_MARKER_ALLOW_MULTI"
 
 _ERROR_ALREADY_EXISTS = 183
 _SW_RESTORE = 9
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 _FLASHW_ALL = 0x00000003
 _FLASHW_TIMERNOFG = 0x0000000C
@@ -62,6 +71,15 @@ if _IS_WINDOWS:
     _kernel32.CreateMutexW.argtypes = [
         ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
     _kernel32.CreateMutexW.restype = wt.HANDLE
+
+    # 用于判断"那个窗口是不是同一个 exe 开的"（见 _same_exe）
+    _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    _kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    _kernel32.CloseHandle.restype = wt.BOOL
 
     _user32.IsWindowVisible.argtypes = [wt.HWND]
     _user32.IsWindowVisible.restype = wt.BOOL
@@ -117,6 +135,26 @@ def read_behavior(path: Optional[Path] = None) -> str:
     return value if value in VALID_BEHAVIORS else DEFAULT_BEHAVIOR
 
 
+def _same_exe(pid: int) -> bool:
+    """该 pid 的映像路径是否与本进程相同。
+    """
+    handle = _kernel32.OpenProcess(
+        _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wt.DWORD(len(buf))
+        if not _kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size)):
+            return False
+        return os.path.normcase(buf.value) == os.path.normcase(sys.executable)
+    except OSError:                 # pragma: no cover - 防御性
+        return False
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
 def _find_visible_main_window() -> Optional[int]:
     """找另一进程里可见、标题为 `Anime Marker` 的顶层窗口。"""
     found: list[int] = []
@@ -133,7 +171,8 @@ def _find_visible_main_window() -> Optional[int]:
             return True
         pid = wt.DWORD()
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value and pid.value != os.getpid():
+        if (pid.value and pid.value != os.getpid()
+                and _same_exe(pid.value)):
             found.append(int(hwnd))
             return False
         return True
