@@ -3,12 +3,6 @@
 - QTimer 定时轮询 **PotPlayer 原生接口**（WM_USER 消息）拿播放位置
 - 解析进度 → 落库 → 达阈值自动标记（**先写本地，再推 Bangumi**）
 - 内存标志位 + 数据库 watched 字段双重防重复
-
-> **进度来源变更（2026-09，实测）**：早期读的是 PotPlayer **窗口标题**里的时间对，
-> 但该版本**根本不会把播放时间放进标题**（`F5 → 基本 → 消息 → 在屏幕上显示播放信息`
-> 只影响画面上的 OSD ✗），于是恒解析失败 —— `watch_log` 恒为空、`progress` 恒为 0、
-> 「看完自动标记」从未生效过。现改用 PotPlayer 暴露的 WM_USER 消息接口：
-> 不需要任何 PotPlayer 设置、毫秒级精确。标题解析保留为兜底（换播放器/版本时可能用上）。
 """
 
 from __future__ import annotations
@@ -62,8 +56,7 @@ def get_window_title(hwnd: int) -> str:
 def query_playback(hwnd: int) -> Optional[tuple[int, int]]:
     """问 PotPlayer 要 (当前位置ms, 总时长ms)；接口不可用时返回 None。
 
-    走 WM_USER 消息（见文件顶部常量说明），**不需要任何 PotPlayer 设置**。
-    返回 0 / 负数一律视为"这个版本不支持/还没开始播"，由调用方回退标题解析。
+    走 WM_USER 消息，不需要任何播放器设置；0 / 负数视为不支持，调用方回退标题解析。
     """
     try:
         total = win32gui.SendMessage(hwnd, win32con.WM_USER,
@@ -85,7 +78,6 @@ class _SyncRunnable(QRunnable):
     `_tick()` 的调用链上，而 `_tick` 由 QTimer 在 UI 线程驱动；
     `mark_episode_watched` 带 `Retry(total=3, connect=3)` + `timeout=10s`，
     网络不通时最坏阻塞 **30+ 秒**，期间界面完全冻结、连关播放器都卡住。
-    详见 `_trigger_watched` 里那段时间线。
 
     **跨线程只做网络、不碰数据库**：`Database` 的所有访问都在主线程
     （见 database 的 `_cursor` 全局锁说明），worker 里调 SQL 会引入锁竞争。
@@ -169,6 +161,10 @@ class ProgressMonitor(QObject):
 
     progress_changed = Signal(int, float)   # episode_id, progress
     watched = Signal(int)                   # episode_id
+    #: 进度到达阈值（**不论该集此前是否已标过看过**）。
+    #: 「到达阈值后关播放器」这类动作挂这里，不能挂在 `watched` 上 ——
+    #: 重看已看过的集时标记会去重，但到达阈值的事实仍成立。
+    threshold_reached = Signal(int)         # episode_id
     error = Signal(str)
     #: 整部看完 → 自动标记「看过」成功（本地已改）。参数 (subject_id, 名称)。
     #: PlayerBridge 转发给 qml_app，用于刷新海报墙/在看页的状态标签。
@@ -184,7 +180,7 @@ class ProgressMonitor(QObject):
         db: Database,
         api: BangumiClient,
         poll_interval: int = 3,
-        trigger_threshold: float = 0.90,
+        trigger_threshold: float = 0.93,
         title_regex: str = "",
         auto_upload: bool = True,
         auto_complete: bool = True,
@@ -210,11 +206,8 @@ class ProgressMonitor(QObject):
         self._last_pos: Optional[int] = None
         # 连续读不到进度的次数（用于"静默失败"时给一次提示）
         self._misses = 0
-        # 与 Bangumi 同步的**后台**线程池。
-        #
-        # 用池而不是"每次新建 QThread"：看完一集就发一个请求，一部番十几集
-        # 会建十几个线程；池复用少量线程即可。maxThreadCount 限制为 2 ——
-        # 同步是"一集一个"的低频动作，没必要并发太多去撞 Bangumi 的限流。
+        # 与 Bangumi 同步的**后台**线程池：每集一个请求，用池复用少量线程即可。
+        # maxThreadCount=2 —— 低频动作，没必要并发太多去撞限流。
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(2)
 
@@ -228,15 +221,8 @@ class ProgressMonitor(QObject):
     ) -> None:
         """在**运行中**更新监控参数（设置页保存后调用）。
 
-        **为什么需要它**：这些参数原先是构造时一次性读入并冻结的
-        （`self.auto_upload = bool(auto_upload)`），而 `ProgressMonitor`
-        在 `PlayerBridge.__init__` 里只建一次、之后一直复用。于是用户在
-        设置页改了「自动上传」「轮询间隔」等，**当前这次运行不会生效**,
-        必须重启程序 —— 表现是"勾了自动上传，看完还是没传，手动刷新才补上"。
-
-        所有参数都是可选：只传要改的那几个，其余保持不动。
-        `poll_interval` 会立即重设 QTimer 间隔（`setInterval` 对运行中的
-        QTimer 同样有效，无需重启定时器）。
+        参数原先只在构造时读一次，改完设置不重启就不生效（"勾了自动上传却仍只
+        写本地"）。都是可选的，只改传进来的那几个；`poll_interval` 会重设 QTimer。
         """
         if poll_interval is not None:
             self._timer.setInterval(max(1, int(poll_interval)) * 1000)
@@ -268,15 +254,9 @@ class ProgressMonitor(QObject):
     def stop(self) -> None:
         """停止监控；**确实停止过才发 `stopped`**。
 
-        **为什么要有这个信号**：
-        播放结束（用户关掉播放器）是"这一集看完了"的**最终确认点** ——
-        阈值触发只是"进度过了 90%"，而停止才意味着这次观看真正结束。
-        界面据此刷新在看页的进度条，用户就不必手动切页触发重取。
-
-        **只在真的在监控时才发**（`self._episode is not None`）：
-        `stop()` 在多个地方被调用（播放器窗口消失、启动失败、退出程序），
-        重复发信号会让界面无谓地刷几次。退出时那一次也会发，但那时
-        界面正在关闭，代价可忽略。
+        播放结束才是"这集看完了"的确认点（阈值只是进度过线），界面据此刷新在看页。
+        `stop()` 会被多处调用（窗口消失、启动失败、退出），只在真在监控时发，
+        免得界面无谓刷新。
         """
         was_monitoring = self._episode is not None
         self._timer.stop()
@@ -288,13 +268,9 @@ class ProgressMonitor(QObject):
     def wait_pending_sync(self, ms: int = 3000) -> None:
         """等待后台同步线程结束（退出时调用）。
 
-        **为什么需要**：同步放在线程池里跑，程序退出时若不等待，正在进行的
-        POST 会被硬切断；更重要的是它的**收尾回调（写库）在主线程**，
-        主线程一结束就永远不会执行 —— 表现为"看完这集、Bangumi 上也标了，
-        本地 `watched_episodes` 却缺这一行"（下次「上传」小窗里又冒出来）。
-
-        给一个上限而不是无限等：网络卡住时不能让退出流程永久挂住，
-        超时就放弃（那一条留待下次同步补齐，不影响已提交的标记）。
+        不等的话，正在进行的 POST 会被硬切断，而收尾回调（写库）在主线程，
+        主线程一结束就永不执行 —— 表现为 Bangumi 标了、本地 `watched_episodes`
+        却缺这一行。给上限而不是无限等，超时留待下次补。
         """
         try:
             if self._pool is not None and self._pool.activeThreadCount() > 0:
@@ -329,30 +305,24 @@ class ProgressMonitor(QObject):
 
         self.progress_changed.emit(ep.id, progress)
 
-        # 阈值判定：**必须"位置在推进"**才算看完。
+        # 阈值判定：必须"位置在推进"（暂停在 98% 不算；拖到结尾算，跳变也是一次
+        # 推进，目前不区分）。
         #
-        # 防的是"**暂停在 98% 一直不动**"被算成看完（人没看完就离开时最常见）；
-        # 注意它拦不住"手动把进度条拖到结尾"—— 拖动同样是一次位置推进，而且
-        # 那本就是个明确动作（旧实现同样会算）。真要区分得看"单次跳变幅度"，
-        # 目前不做。
+        # `watched` 现查库而不是用 `ep.watched`：`ep` 是 start() 时的快照，播放中
+        # 可能已被手动标记/补传，超阈值会重复写 `watched_at` 并多 POST 一次。
         #
-        # **`watched` 必须现查库、不能用 `ep.watched`**（踩坑）：
-        # `ep` 是 `start()` 时抓的**快照**，播放期间可能已经过期 ——
-        # 用户在详情页手动点过「标记看过」、或用「上传」小窗补传过，
-        # 库里已是 1 而快照仍是 0。此时超阈值会**再触发一次**：
-        #   ① 本地 `mark_watched()` 覆盖掉原来的 `watched_at` 时间；
-        #   ② 再 POST 一次 Bangumi（接口幂等，但白白多一次请求）。
-        # 现查一次库代价极小（本地 SQLite），换掉这个竞态。
+        # 「已看过」只挡标记，不挡 `threshold_reached` —— 重看时仍要按设置退播放器。
         if (progress >= self.threshold and advancing
-                and ep.id not in self._triggered
-                and not self._is_watched(ep.id)):
-            self._trigger_watched(ep)
+                and ep.id not in self._triggered):
+            self._triggered.add(ep.id)
+            if not self._is_watched(ep.id):
+                self._trigger_watched(ep)
+            self.threshold_reached.emit(ep.id)
 
     def _is_watched(self, episode_id: int) -> bool:
-        """现查库确认该集是否已标记看过（不用启动时的快照，见 _tick 说明）。
+        """现查库确认该集是否已标记看过（不用快照，见 _tick）。
 
-        查不到（集被删 / 重扫换了 id）时保守返回 True —— 宁可漏标一次
-        （用户可在详情页手动补），也不要对着一条不存在的记录反复写。
+        查不到时保守返回 True：宁可漏标一次，也不要对着不存在的记录反复写。
         """
         try:
             row = self.db.get_episode(episode_id)
@@ -364,10 +334,8 @@ class ProgressMonitor(QObject):
     def _read_progress(self, hwnd: int) -> tuple[Optional[float], bool]:
         """读一次进度 → (progress 或 None, 位置是否在推进)。
 
-        两级来源：
-          ① PotPlayer 原生接口（首选，毫秒级）—— 能判断"位置在推进"：暂停不动、
-             拖进度条只会跳一次，因此只有**真的在往下播**才会满足推进条件；
-          ② 窗口标题里的时间对（兜底）—— 拿不到位置，退化为不做推进判定。
+        优先原生接口（能判断位置在推进：暂停不动、拖动只跳一次）；
+        拿不到时退回窗口标题的时间对，此时不做推进判定。
         """
         got = query_playback(hwnd)
         if got is not None:
@@ -380,9 +348,8 @@ class ProgressMonitor(QObject):
     def _note_miss(self) -> None:
         """连续读不到进度时**提示一次**。
 
-        **为什么必须提示**：这两个来源的失败完全不报错，
-        排查时只能靠"数据库里 progress 恒为 0"倒推 ✗ —— 用户则会以为
-        是自己没设置对。提示一次即可，不刷屏。
+        两个来源失败时都不报错，不提示的话用户只能靠"数据库里 progress 恒为 0"
+        倒推。提示一次即可，不刷屏。
         """
         self._misses += 1
         if self._misses == self.MISS_HINT_AFTER:
@@ -395,28 +362,15 @@ class ProgressMonitor(QObject):
     def maybe_complete_subject(self, subject_id: int) -> None:
         """「每集都看过」→ 自动把条目标为「看过」；有 Token 则同步 Bangumi。
 
-        **触发点（两个，都发生在"某一集刚被标看过"之后）**：
-          ① `_trigger_watched` —— 播放器看完自动标记（主场景：看完最后一集）；
-          ② `PlayerBridge.markWatched` —— 详情页手动勾。
-        两个入口都走这里，保证"无论怎么标，最后一集标完就完结"。
+        触发点两个（都在"某集刚被标看过"之后）：`_trigger_watched` 与
+        `PlayerBridge.markWatched`，保证怎么标都能在最后一集标完时完结。
 
-        **判定**用 `db.subject_all_watched`（**看过集数** ≥ 官方正片数），
-        不是"本地文件全看过" —— 本地往往缺集，
-        按文件判会把"追到一半"误判成"看完了"；也不是"最大集号 ≥ 官方集数"
-        —— 跨季连续编号的番集号和集数不同量纲。
-        两个口径的取舍见 `Database.subject_all_watched`。
+        判定用 `db.subject_all_watched`（看过集数 ≥ 官方正片数），不按本地文件
+        也不按最大集号（缺集、跨季连续编号都会误判）。
 
-        **顺序：本地先写，远端异步** —— 与 `_CollectTypeWorker`（用户手动
-        改状态，远端成功才落本地）**相反**，原因：
-          - 这里改的是"本地看完"这一**既成事实**的快照，不是用户意图；
-            写本地没有"失败要回滚"的问题；
-          - 远端失败（断网/没 Token）不该把本地状态也卡住 —— 用户看到
-            的应始终是"我看完了"。
-        与 `_CollectTypeWorker` 并发时最坏情况是互相覆盖一次快照，
-        下次进详情页回查即恢复一致（那里有回查机制）。
-
-        **重复触发安全**：判定便宜（两条 SQL），且 `collect_type == 2`
-        直接短路 —— 已经是「看过」就什么都不做。
+        **本地先写、远端异步**（与 `_CollectTypeWorker` 相反）：这里写的是既成
+        事实的快照，远端失败不该把本地状态也卡住；并发最坏是互相覆盖一次，
+        下次详情页回查即恢复。已经是「看过」时直接短路。
         """
         if not self.auto_complete:
             return
@@ -432,17 +386,11 @@ class ProgressMonitor(QObject):
 
         name = subj.name_cn or subj.name or ""
 
-        # ---- 还有集没传到 Bangumi → 先不完结----
-        #
-        # 判据复用 `Database.pending_uploads()`（= 本地看过、Bangumi 未标），
-        # 与小窗里的数字、实际补传的筛选**是同一个查询**，不会分叉出第二套口径。
-        # 补齐之后有两条路会自动回来重问一次：
-        #   · `_on_sync_finished` —— 看完一集的自动上传成功；
-        #   · `InProgressBridge._on_upload_finished` —— 手动补传成功（钩子接回来）。
-        #
-        # **没 Token / 没匹配 Bangumi 时不设这道闸**：那时根本无处可传，
-        # 拦住只会让"看完自动标记"对离线用户永久失效
-        # （与"没 Token 时降级为本地可用"同一个原则）。
+        # ---- 还有集没传到 Bangumi → 先不完结 ----
+        # 判据复用 `pending_uploads()`（与小窗里的数字、补传的筛选是同一个查询）。
+        # 补齐后 `_on_sync_finished` / `_on_upload_finished` 会回来重问一次。
+        # 没 Token / 没匹配 Bangumi 时不设这道闸 —— 那时无处可传，拦住只会让
+        # 离线用户永远完结不了。
         if self._can_upload(subj) and self._has_pending_upload(subject_id, name):
             return
 
@@ -469,9 +417,7 @@ class ProgressMonitor(QObject):
     def _can_upload(self, subj) -> bool:
         """这一部此刻**有没有可能**把集级记录传上去（有 Token 且匹配了 Bangumi）。
 
-        问的是"有没有可能"而不是"上次传成功没有"：判据只取配置与匹配结果，
-        与网络此刻通不通无关 —— 断网只是"晚一点传"，那道闸照样要拦住「看过」
-        （见 `maybe_complete_subject`）。
+        只看配置与匹配结果、不看网络：断网只是"晚一点传"，闸照样要拦住。
         """
         if subj is None or not getattr(subj, "bangumi_id", 0):
             return False
@@ -480,9 +426,7 @@ class ProgressMonitor(QObject):
     def _has_pending_upload(self, subject_id: int, name: str) -> bool:
         """这一部有没有「本地看过、Bangumi 未标」的集；**查询失败按"有"处理**。
 
-        失败时按有处理（= 暂不完结）是保守的一侧：它只推迟一个自动动作，
-        用户仍可在详情页手动改状态；反过来（失败就当已传完）会静默造成
-        "Bangumi 上还在看、本地已成看过"的分叉 —— 那正是这次要修的毛病。
+        按有处理只会推迟一次自动动作；反过来会造成"Bangumi 还在看、本地已成看过"。
         """
         try:
             return bool(self.db.pending_uploads([int(subject_id)])
@@ -496,8 +440,7 @@ class ProgressMonitor(QObject):
     def _on_complete_finished(self, subject_id: int, name: str,
                               error: str) -> None:
         """后台同步收藏状态的收尾（主线程）。失败只记日志 —— 本地已标记，
-        用户可随时在详情页手动改；弹窗反而打扰（与集级同步的提示策略不同，
-        那个失败会提示因为用户正等着看结果，这里是自动动作）。"""
+        用户可随时手动改；这是自动动作，弹窗反而打扰。"""
         if error:
             log.warning("同步「看过」到 Bangumi 失败（本地已标记）：%s", error)
             return
@@ -507,11 +450,8 @@ class ProgressMonitor(QObject):
     def _trigger_watched(self, ep: Episode) -> None:
         """看完一集：**先写本地，再推 Bangumi**（顺序不能反）。
 
-        早期是"先 POST Bangumi，成功才写本地" ——
-        一次网络抖动就等于"这集没看过" ✗；而本地记录正是「上传」功能的数据源，
-        丢了就得重看一遍才能补回来。
-        现在两者解耦：**本地记录 = "我看过"，Bangumi 标记 = "同步成功"** ——
-        同步失败只提示，事后用动态页/在看页的「上传」补齐即可。
+        本地记录是「上传」功能的数据源，丢一次就得重看；所以两者解耦：
+        本地 = "我看过"，Bangumi 标记 = "同步成功"，同步失败事后补传即可。
         """
         # ---- 1. 本地先落袋（不依赖网络，也不依赖有没有匹配到 Bangumi）----
         try:
@@ -519,27 +459,21 @@ class ProgressMonitor(QObject):
         except Exception as e:
             log.exception("写本地观看记录失败 episode_id=%s: %s", ep.id, e)
             return
-        self._triggered.add(ep.id)
         self.watched.emit(ep.id)
         log.info("已记录本地看过 episode_id=%s（第 %s 集）", ep.id, ep.ep_index)
 
-        # ---- 「自动完结」检查（v15）----
-        # 本地落袋后立刻查：这集是不是最后一集。是 → 条目自动标「看过」。
-        # 放在本地标记之后（而不是函数末尾）：即使该集没有 bangumi_ep_id、
-        # 或者自动上传关闭（走不到同步那几步），本地"看完最后一集"的
-        # 事实也已经成立，完结检查不该被跳过。
+        # ---- 「自动完结」检查 ----
+        # 本地落袋后立刻查（放在这里而不是函数末尾：没有 bangumi_ep_id 或
+        # 关了自动上传时走不到同步，但"看完最后一集"的事实已经成立）。
         self.maybe_complete_subject(ep.subject_id)
 
         # ---- 2. 再同步到 Bangumi（失败不影响本地记录）----
         if not ep.bangumi_ep_id:
             log.warning("episode_id=%s 无 bangumi_ep_id，跳过同步（本地已记录）", ep.id)
             return
-        # **必须换成 Bangumi 条目 ID**：`Episode.subject_id` 是本地
-        # `subjects.id`（外键），而 `mark_episode_watched` 要的是 Bangumi 的
-        # `subject_id` —— 两者毫无关系。早期直接传 `ep.subject_id`，
-        # 于是每次自动标记都 POST 到"另一个条目"上，必然 400/404 失败，
-        # 表现为「看完自动标记」从来没成功过（`episodes.watched` 全 0、
-        # watch_log 为空），而不是网络问题。
+        # **必须换成 Bangumi 条目 ID**：`ep.subject_id` 是本地外键，而
+        # `mark_episode_watched` 要 Bangumi 的 subject_id —— 传错会 400/404，
+        # 表现为自动标记从来没成功过。
         subject = self.db.get_subject(ep.subject_id)
         if subject is None or not subject.bangumi_id:
             log.warning("episode_id=%s 的条目未匹配 Bangumi（本地 id=%s），跳过同步",
@@ -549,39 +483,21 @@ class ProgressMonitor(QObject):
             # 关掉自动上传：只留本地记录，等用户在小窗里勾选上传
             log.info("自动上传已关闭，episode_id=%s 仅记录本地（可在动态页「上传」补传）", ep.id)
             return
-        # ---- 3. 网络同步：**必须放到后台线程**----
-        #
-        # 这里是 `_tick()` 的调用链，
-        # 而 `_tick` 由 QTimer 在 **UI 线程** 驱动。早期直接在下面同步调
-        # `api.mark_episode_watched()`，该请求带 `Retry(total=3, connect=3)`
-        # 且 timeout=10s —— **最坏情况在 UI 线程里阻塞 30+ 秒**：
-        #
-        #     16:23:07  第 1 次重试（connect timeout 10s）
-        #     16:23:18  第 2 次重试
-        #     16:23:30  第 3 次重试
-        #     16:23:40  最终失败        ← 这 33 秒界面完全冻结
-        #     16:23:42  用户关 PotPlayer 的操作也卡住 → "程序未响应"
-        #
-        # 网络正常时这个 POST 只要几百毫秒，所以平时看不出来；一旦
-        # `api.bgm.tv` 连不上（连接超时，而非 5xx）就必然复现。
-        #
-        # 修法：交给线程池，UI 线程立刻返回。失败/成功仍走同一套处理
-        # （提示 + 写回本地），只是时机变成"稍后"。
+        # ---- 3. 网络同步：**必须放到后台线程** ----
+        # 这段在 `_tick`（UI 线程）的调用链上，而 POST 带重试 + 10s 超时，
+        # 连不上 Bangumi 时最坏阻塞 30+ 秒、界面完全冻结（连关播放器都卡）。
+        # 交给线程池，UI 立刻返回；结果仍回主线程处理（提示 + 写回本地）。
         self._pool.start(_SyncRunnable(self, ep, subject))
 
     @Slot(int, int, str, str, bool)
     def _on_sync_finished(self, episode_id: int, bangumi_id: int,
                           subject_name: str, error: str,
                           auth_failed: bool = False) -> None:
-        """后台同步的收尾（**在主线程执行**，见 _SyncRunnable 的说明）。
+        """后台同步的收尾（**主线程**，见 _SyncRunnable）。
 
-        - `error` 非空 → 后台 POST 失败：本地记录早已写好（`_trigger_watched`
-          第 1 步），这里只提示用户怎么补。
-          **但"Token 被拒"不能说「可用『上传』补齐」**（`auth_failed=True`）——
-          补传走的还是同一个 Token，点过去只会再吃一次 401，等于把人支到
-          一个必然失败的地方。
-        - 成功 → 写回 `watched_episodes` + 清该条目的同步水位，
-          这两步都碰数据库，因此必须留在主线程（见 _SyncRunnable 的边界说明）。
+        失败时本地记录早已写好，只提示怎么补；但"Token 被拒"不能说「用『上传』
+        补齐」—— 补传用同一个 Token，只会再吃一次 401。成功则写回
+        `watched_episodes` 并清水位（都碰数据库，所以留在主线程）。
         """
         if error:
             if auth_failed:
@@ -597,17 +513,10 @@ class ProgressMonitor(QObject):
 
         log.info("已同步到 Bangumi：episode_id=%s（条目 %s）", episode_id, bangumi_id)
 
-        # ---- 把这一集写回本地「已同步」表 ----
-        #
-        # `watched_episodes` 是「**从 Bangumi 拉回来的**
-        # 已标记集」；而这里是「**推过去**」—— 只 POST 不写回，这张表就永远缺这一行。
-        # 于是 `Database.pending_uploads()` 的判据
-        # （`LEFT JOIN watched_episodes ... WHERE w.bangumi_ep_id IS NULL`）
-        # 会把**刚刚自动上传成功的集**继续算成"待上传" ✗ 
-        #
-        # 与手动补传走同一条路（见 InProgressBridge._on_upload_finished）：
-        # upsert 后动态页立刻出现 `bgm` 标记，不必等下一次集级同步。
-        # `watched_at` 取**上传时刻**，与 Bangumi 网页记录的时间一致。
+        # ---- 写回本地「已同步」表 ----
+        # `watched_episodes` 本来只装"从 Bangumi 拉回来的"集，这里是"推过去"的
+        # —— 不写回的话 `pending_uploads` 会把刚传成功的集一直算成待上传。
+        # 与手动补传同一条路，动态页立刻出现 `bgm` 标记；`watched_at` 取上传时刻。
         ep = self.db.get_episode(episode_id)
         if ep is None:
             # 条目在同步期间被删了（重扫 / 手动删除）：无事可做
@@ -636,10 +545,7 @@ class ProgressMonitor(QObject):
             log.warning("让条目 %s 的集级记录重新同步失败（不影响标记）: %s",
                         bangumi_id, e)
 
-        # ---- 回头补一次「自动完结」判定 ----
-        #
-        # 这就是 `maybe_complete_subject` 那道闸放行的时刻：看完最后一集时
-        # 这一集还是"本地看过、Bangumi 未标"（PATCH 还在路上），闸拦住了；
-        # 现在它已经在 Bangumi 上了（`watched_episodes` 刚写回），条件成立。
-        # 放在最后而不是写回之前：判定读的正是上面刚写回的那一行。
+        # ---- 补一次「自动完结」判定 ----
+        # 那道闸的放行时刻：看完最后一集时这集还是"本地看过、远端未标"被拦住，
+        # 现在写回了 `watched_episodes`，条件成立。必须放在写回之后。
         self.maybe_complete_subject(int(ep.subject_id))

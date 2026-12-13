@@ -170,13 +170,13 @@ DEFAULTS: dict[str, dict[str, str]] = {
     "monitor": {
         "poll_interval": "3",
         # 看完一集的判定阈值（播放进度达到多少算看完，0~1）。
-        "trigger_threshold": "0.90",
+        "trigger_threshold": "0.93",
         # 达到触发阈值时，**关闭播放器并把本软件提到最前**。
         #
         #   开：进度到阈值 → 自动标记看过 → 关掉 PotPlayer → 本软件到前台，
         #       接着就能挑下一集（设置页「达到阈值后」开关）。
         #   关（默认）：只标记，不动播放器 —— 默认不替用户关窗口，
-        #       因为"看到 90% 但还想把片尾看完"很常见。
+        #       因为"看到 93% 但还想把片尾看完"很常见。
         #
         # 关闭用的是 WM_CLOSE（与点标题栏 × 同一条路径），播放器会正常收尾。
         "exit_player_on_trigger": "false",
@@ -393,4 +393,4 @@ class Config:
 
     @property
     def trigger_threshold(self) -> float:
-        return self.getfloat("monitor", "trigger_threshold", 0.90)
+        return self.getfloat("monitor", "trigger_threshold", 0.93)

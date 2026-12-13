@@ -155,7 +155,7 @@ class PlayerBridge(QObject):
             db=db,
             api=api,
             poll_interval=config.getint("monitor", "poll_interval", 3),
-            trigger_threshold=config.getfloat("monitor", "trigger_threshold", 0.95),
+            trigger_threshold=config.getfloat("monitor", "trigger_threshold", 0.93),
             title_regex=config.get("monitor", "title_regex", ""),
             auto_upload=config.getbool("bangumi", "auto_upload", True),
             auto_complete=config.getbool(
@@ -164,6 +164,7 @@ class PlayerBridge(QObject):
         )
         self._monitor.progress_changed.connect(self._on_progress)
         self._monitor.watched.connect(self._on_watched)
+        self._monitor.threshold_reached.connect(self._on_threshold_reached)
         self._monitor.error.connect(self.failed)
         # 「自动完结」结果 → 状态栏提示 + 转发给 qml_app（刷状态标签）
         self._monitor.subject_completed.connect(self._on_subject_completed)
@@ -185,7 +186,7 @@ class PlayerBridge(QObject):
         self._monitor.apply_config(
             poll_interval=self._config.getint("monitor", "poll_interval", 3),
             trigger_threshold=self._config.getfloat(
-                "monitor", "trigger_threshold", 0.95),
+                "monitor", "trigger_threshold", 0.93),
             title_regex=self._config.get("monitor", "title_regex", ""),
             auto_upload=self._config.getbool("bangumi", "auto_upload", True),
             auto_complete=self._config.getbool(
@@ -437,8 +438,13 @@ class PlayerBridge(QObject):
     def _on_watched(self, episode_id: int) -> None:
         self.watched.emit(episode_id)
         self.message.emit(f"已自动标记看过：{self._playing_title}")
-        # 到达阈值后的可选动作（设置页「达到阈值后：退出播放器」）；
-        # 现读配置不缓存，改完设置立即生效。
+
+    def _on_threshold_reached(self, episode_id: int) -> None:
+        """到达阈值后的可选动作（设置页「达到阈值后：退出播放器」）。
+
+        不放在 `_on_watched` 里：重看已看过的集时标记会去重、`watched`
+        不发，但按设置仍应退出播放器。配置现读不缓存，改完立即生效。
+        """
         if self._config.getbool("monitor", "exit_player_on_trigger", False):
             self._exit_player_and_raise()
 

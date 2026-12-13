@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Layouts
 
 // 设置页：Bangumi / 路径 / 启动器 / 监控 / 扫描与匹配 / qBittorrent / RSS / 界面。
 //
@@ -60,9 +59,9 @@ Item {
 
     /// 当前字体列表里是否有这个族名
     function hasFontFamily(family) {
-        var want = String(family)
-        for (var i = 0; i < root.fontOptions.length; i++) {
-            var item = root.fontOptions[i]
+        const want = String(family)
+        for (let i = 0; i < root.fontOptions.length; i++) {
+            const item = root.fontOptions[i]
             if (item && item.family !== undefined
                     && String(item.family) === want)
                 return true
@@ -95,17 +94,17 @@ Item {
         function find(item, depth) {
             if (depth > 12 || !item || !item.children)
                 return null
-            for (var i = 0; i < item.children.length; i++) {
-                var c = item.children[i]
+            for (let i = 0; i < item.children.length; i++) {
+                const c = item.children[i]
                 if (c.objectName === fieldId)
                     return c
-                var r = find(c, depth + 1)
+                const r = find(c, depth + 1)
                 if (r)
                     return r
             }
             return null
         }
-        var w = find(root, 0)
+        const w = find(root, 0)
         if (!w)
             return false
 
@@ -181,17 +180,17 @@ Item {
         function find(item, depth) {
             if (depth > 12 || !item || !item.children)
                 return null
-            for (var i = 0; i < item.children.length; i++) {
-                var c = item.children[i]
+            for (let i = 0; i < item.children.length; i++) {
+                const c = item.children[i]
                 if (c.objectName === fieldId)
                     return c
-                var r = find(c, depth + 1)
+                const r = find(c, depth + 1)
                 if (r)
                     return r
             }
             return null
         }
-        var w = find(root, 0)
+        const w = find(root, 0)
         if (!w) {
             console.log("debugSet: 未找到", fieldId)
             return false
@@ -224,8 +223,8 @@ Item {
         // **必须换一个新对象**：把同一个对象引用赋回 var 属性时，
         // QML 认为值没变、不发 cfgChanged —— 绑定了 `root.cfg` 的
         // fontCombo.currentFamily 就不会跟着更新（上传完字体选不中新项）。
-        var copy = {}
-        for (var k in root.cfg)
+        const copy = {}
+        for (let k in root.cfg)
             copy[k] = root.cfg[k]
         copy[key] = value
         root.cfg = copy
@@ -274,9 +273,9 @@ Item {
 
     /// 按 id（用户字体目录里的文件名）找下拉项
     function fontById(id) {
-        var want = String(id || "")
-        for (var i = 0; i < root.fontOptions.length; i++) {
-            var item = root.fontOptions[i]
+        const want = String(id || "")
+        for (let i = 0; i < root.fontOptions.length; i++) {
+            const item = root.fontOptions[i]
             if (item && String(item.id || "") === want)
                 return item
         }
@@ -318,8 +317,8 @@ Item {
 
         // ② 已保存 / 正在使用的字体
         if (family !== "" && savedFamily === family) {
-            var ok = settingsBridge
-                     && settingsBridge.saveAll({ "ui.font_family": "" })
+            const ok = settingsBridge
+                       && settingsBridge.saveAll({ "ui.font_family": "" })
             if (!ok) {
                 root.statusMessage("字体已删除，但恢复系统默认失败（详见日志）")
             } else if (selection === family) {
@@ -1214,10 +1213,10 @@ Item {
                     hint: "「触发阈值」是做什么的？\n\n"
                           + "播放进度达到这个比例时，自动把当前这一集标记为"
                           + "「看过」（并同步到 Bangumi，见上方「自动上传」）。"
-                          + "默认值 0.90 表示看到 90% 就算看完，可按需调整。\n\n"
+                          + "默认值 0.93 表示看到 93% 就算看完，可按需调整。\n\n"
                           + "为什么不是 100%：\n"
                           + "片尾曲、下集预告往往还占几分钟，等真正播完会"
-                          + "错过「看到最后一刻」这种情况；而设成 0.9 左右时，"
+                          + "错过「看到最后一刻」这种情况；而设成 0.93 左右时，"
                           + "通常已经越过正片。越接近 1.0 判定越严格。\n\n"
                           + "暂停在结尾不算：\n"
                           + "只有播放位置仍在向前推进才算达成；暂停不动、"
@@ -1225,7 +1224,7 @@ Item {
                     NumberStepper {
                         id: thresholdField
                         objectName: "thresholdField"
-                        value: root.getFloat("monitor.trigger_threshold", 0.90)
+                        value: root.getFloat("monitor.trigger_threshold", 0.93)
                         minimum: 0
                         maximum: 1.0
                         step: 0.01
@@ -1238,7 +1237,7 @@ Item {
                     width: parent.width
                     label: "达到阈值后"
                     hint: "开启后，进度达到「触发阈值」时会：\n\n"
-                          + "① 自动标记本集看过（照常）；\n"
+                          + "① 自动标记本集看过（已标过的集不重复标记）；\n"
                           + "② 关闭 PotPlayer（等同于点它的 ×，会正常收尾）；\n"
                           + "③ 把本软件提到最前，接着挑下一集。\n\n"
                           + "默认关闭：到达阈值但还想把片尾看完很常见，"
