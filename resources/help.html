@@ -90,7 +90,10 @@
     <h3>1. Bangumi Token</h3>
     <ul>
       <li>到 <a href="https://next.bgm.tv/demo/access-token">next.bgm.tv/demo/access-token</a>
-          申请一个，<b>记得勾选「读取收藏」权限</b>（不勾的话收藏同步会失败）。</li>
+          申请一个，<b>只勾下面这两项权限</b>（其余都不用勾）：
+          <br>· <b>获取用户收藏</b>（<code>read:collection</code>）—— 拉取在看 / 收藏列表与逐集记录；
+          <br>· <b>修改用户收藏</b>（<code>write:collection</code>）—— 标记看过、修改收藏状态、自动完结。</li>
+      <li>少勾「获取用户收藏」拉不到列表；少勾「修改用户收藏」标记看过、改收藏状态会返回 403。</li>
       <li>填写后会校验一次；通过后收藏列表、动态页才会开始工作。</li>
     </ul>
 
@@ -282,7 +285,7 @@
 
     <h3>连不上 Bangumi</h3>
     <ul>
-      <li>确认 Token 申请时勾选了「读取收藏」权限。</li>
+      <li>确认 Token 申请时勾选了「获取用户收藏」和「修改用户收藏」两项权限。</li>
       <li>国内网络不稳定时，在「设置 → Bangumi」里填代理。</li>
       <li>程序的错误提示会区分服务端故障与本地网络 / 代理问题。</li>
     </ul>

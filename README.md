@@ -72,7 +72,7 @@ python main.py
 
 | 配置项                  | 说明                                                                                                        |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------- |
-| **Bangumi Token** | 获取：[https://next.bgm.tv/demo/access-token](https://next.bgm.tv/demo/access-token)（勾选「读取收藏」权限） |
+| **Bangumi Token** | 获取：[https://next.bgm.tv/demo/access-token](https://next.bgm.tv/demo/access-token)（勾选「获取用户收藏」`read:collection` 与「修改用户收藏」`write:collection`，其余不用勾） |
 | 媒体库根目录            | 本地动漫所在目录，多个用 `;` 分隔                                                                         |
 | PotPlayer 路径          | `PotPlayerMini64.exe`                                                                                     |
 | 小黄鸭路径              | `LosslessScaling.exe`（可选）                                                                             |
