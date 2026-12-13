@@ -309,8 +309,8 @@ class QmlApp:
         self.refill_bridge.kick_after_startup()
         self.inprogress_bridge.kickAutoUpload()
 
-    @Slot()
-    def _on_player_raise_requested(self) -> None:
+    @Slot(float)
+    def _on_player_raise_requested(self, threshold: float) -> None:
         """把主窗口提到最前（达到阈值、按设置退出播放器后调用）。
 
         达到阈值时播放器往往仍在前台，Windows 会拒绝非前台进程的
@@ -319,7 +319,12 @@ class QmlApp:
         本软件，与单实例「重复打开 → 聚焦」用的是同一套做法。
 
         窗口被最小化时先还原，否则置顶的仍是任务栏里那个缩略图。
+
+        `threshold` 是触发时**实际生效**的阈值（0~1），由 `PlayerBridge`
+        随信号送来 —— 日志里必须写清是按哪个值判定的，否则用户调完阈值
+        再回看日志会分不清"这次到底是 90% 还是 95% 触发的"。
         """
+        pct = f"{float(threshold) * 100:g}%"
         win = self.window
         if win is None:
             return
@@ -336,9 +341,9 @@ class QmlApp:
         try:
             # Qt 自己的激活再兜一层（也能处理最小化之外的窗口状态）
             win.requestActivate()
-            log.info("达到阈值：已将主窗口提到最前（hwnd=%s）", hwnd)
+            log.info("达到阈值（%s）：已将主窗口提到最前（hwnd=%s）", pct, hwnd)
         except Exception as e:          # pragma: no cover - 防御性
-            log.warning("把主窗口提到最前失败：%s", e)
+            log.warning("把主窗口提到最前失败（阈值 %s）：%s", pct, e)
 
     @Slot(int)
     def _on_playback_stopped(self, subject_id: int) -> None:

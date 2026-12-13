@@ -79,15 +79,9 @@ class _LaunchWorker(QRunnable):
         except Exception as e:          # pragma: no cover - 防御性
             log.exception("启动播放器异常 episode_id=%s", self._episode_id)
             err = str(e)
-        # 回主线程收尾（写状态 + 开监控 + 发信号）。
-        #
-        # **必须防 `RuntimeError`**：启动链可能跑十几秒，
-        # 用户完全可能在这期间就退出程序 —— 那时 `PlayerBridge` 的 C++
-        # 对象已经销毁，`invokeMethod` 会抛
-        #     RuntimeError: Internal C++ object (PlayerBridge) already deleted
-        # 而这是在子线程里，异常没人接、直接刷一屏堆栈（Qt 会打印
-        # "Error calling Python override of QRunnable::run()"）。
-        # 此时本来就什么都不该做了（程序都要退了），静默返回即可。
+        # 回主线程收尾。启动链要十几秒，期间用户可能已退出程序 —— 那时
+        # bridge 的 C++ 对象已销毁，invokeMethod 会抛 RuntimeError，而子线程
+        # 里没人接、直接刷屏。程序都要退了，静默返回即可。
         try:
             QMetaObject.invokeMethod(
                 self._bridge, "_on_launch_finished", Qt.QueuedConnection,
@@ -122,7 +116,11 @@ class PlayerBridge(QObject):
     #:
     #: 由 `QmlApp` 接住并操作真实窗口 —— `PlayerBridge` 不该认识 QML 窗口，
     #: 这样它也能被单独测试（发信号即可验证）。
-    raiseRequested = Signal()
+    #:
+    #: 参数是**触发时实际生效的阈值**（0~1，来自 `ProgressMonitor.threshold`
+    #: 而不是现读配置）：两处日志（关播放器 / 提窗口）必须写同一个数，
+    #: 否则用户改完阈值再看日志，会对不上到底按哪个值触发的。
+    raiseRequested = Signal(float)
 
     def __init__(
         self,
@@ -137,25 +135,19 @@ class PlayerBridge(QObject):
         self._api = api
 
         self._playing_episode_id = 0
-        # 集名（episodes.title）。**不是动漫名** —— 那个见 _playing_subject_name。
+        # 集名（episodes.title），**不是动漫名**（动漫名见下一条）。
         self._playing_title = ""
-        # 动漫名（subjects.name_cn / name）。播放时查一次并缓存，
-        # 供状态栏显示；状态栏每次进度变化都读它，不能每次查库。
+        # 动漫名：播放时查一次缓存（状态栏每次进度变化都读它，不能查库）。
         self._playing_subject_name = ""
-        # 集号显示文本（"第 3 集" / "SP01"），同样是播放时算好缓存。
+        # 集号显示文本（"第 3 集" / "SP01"），同样播放时算好。
         self._playing_episode_label = ""
-        # 当前播放所属条目的**本地 id**（0 = 没在播 / 未知）。
-        # 监控停止时要用它告诉界面"刷哪一部"（见 playbackStopped）。
+        # 所属条目的**本地 id**（0 = 未知），监控停止时告诉界面刷哪一部。
         self._playing_subject_id = 0
         self._progress = 0.0
 
-        #: 启动链的后台线程池（见 _LaunchWorker 的说明）。
-        #:
-        #: `maxThreadCount=1`：播放是**互斥**动作 —— 用户连点两集时，
-        #: 两条启动链同时跑会各发一次全屏键/插帧键，互相打架
-        #: （表现为窗口在全屏/窗口之间乱切）。串行执行让第二次排队等第一次
-        #: 跑完，行为可预期（与 monitor 那个"限流防撞 Bangumi"的池同理，
-        #: 只是这里限到 1）。
+        #: 启动链的后台线程池。`maxThreadCount=1`：播放是**互斥**动作 ——
+        #: 连点两集会各发一次全屏键/插帧键互相打架（窗口乱切），串行执行
+        #: 让第二次排队等第一次跑完。
         self._launch_pool = QThreadPool(self)
         self._launch_pool.setMaxThreadCount(1)
 
@@ -184,16 +176,11 @@ class PlayerBridge(QObject):
         self._monitor.api = api
 
     def apply_config(self) -> None:
-        """设置保存后，把**监控相关配置**同步给运行中的 monitor（无需重启）。
+        """设置保存后把监控参数同步给运行中的 monitor（无需重启）。
 
-        **为什么必须显式同步**：`ProgressMonitor` 只在 `__init__` 里建一次，
-        监控参数（自动上传 / 轮询间隔 / 阈值 / 标题正则）原先都是构造时
-        一次性读入的，改完配置不重启程序不生效。表现就是"勾了自动上传，
-        看完这集仍只写本地，得手动刷新才补传上 Bangumi"。
-
-        `player.path` / `player.fullscreen` / `ls_path` 等启动参数不需要
-        同步 —— `playEpisode()` 每次播放都现读配置
-        （见该方法内构造 `PlayerLauncher` 的地方）。
+        `ProgressMonitor` 只在构造时读一次配置，不同步就会出现"勾了自动上传
+        却仍只写本地"。`player.*` / `ls_path` 等启动参数不用同步 ——
+        `playEpisode()` 每次播放都现读配置。
         """
         self._monitor.apply_config(
             poll_interval=self._config.getint("monitor", "poll_interval", 3),
@@ -212,33 +199,24 @@ class PlayerBridge(QObject):
 
     @Property(str, notify=playingChanged)
     def playingTitle(self) -> str:
-        """当前播放的**集名**（如「思考的芦苇」）。
-
-        注：这是**集**的标题，不是动漫名 —— 动漫名见 `playingSubjectName`。
-        """
+        """当前播放的**集名**（不是动漫名，动漫名见 `playingSubjectName`）。"""
         return self._playing_title
 
     @Property(str, notify=playingChanged)
     def playingSubjectName(self) -> str:
-        """当前播放所属的**动漫名**（优先中文名）。
+        """当前播放所属的**动漫名**（中文名优先）。
 
-        **为什么单独一个属性**（"状态写清楚什么动漫播放中"）：
-        状态栏原来只有 `播放中 93%`，看不出是哪部；而 `playingTitle`
-        存的其实是**集名**（`episodes.title`），拿它当动漫名是错的。
-        动漫名只能由 `episodes.subject_id → subjects` 查出来，
-        在 `playEpisode` 时取一次缓存住（状态栏每次进度变化都要读它，
-        不能每次都查库 —— 见那里的说明）。
+        状态栏只有「播放中 93%」时看不出是哪部；名字在播放时查一次缓存，
+        供每次进度变化读取（不能查库）。
         """
         return self._playing_subject_name
 
     @Property(str, notify=playingChanged)
     def playingEpisodeLabel(self) -> str:
-        """当前播放集的**集号显示文本**：正片是「第 N 集」，附加内容是 `SP01` 等。
+        """集号显示文本：正片「第 N 集」，附加内容用 `ep_label`（SP01/OVA02…）。
 
-        规则与详情页左列一致（见 library._episode_to_dict 的 `label`）：
-        附加内容用 `ep_label`（`SP01`/`OVA02`/`NCOP3`…），正片用集号；
-        集号是整数时去掉小数点（`3.0` → `第 3 集`），带小数（`12.5`）
-        原样显示 —— 那些是未识别为附加内容、被顺延编号的文件。
+        与详情页左列同规则（见 library._episode_to_dict 的 `label`），
+        `3.0` → `第 3 集`，`12.5` 原样保留。
         """
         if not self._playing_episode_label:
             return ""
@@ -256,18 +234,11 @@ class PlayerBridge(QObject):
     # ---------- 动作 ----------
     @Slot(int, result=bool)
     def playEpisode(self, episode_id: int) -> bool:
-        """开始播放指定集数（**异步**）。返回是否**已受理**（不是"已播上"）。
+        """开始播放指定集数（**异步**）。返回是否**已受理**，不是"已播上"。
 
-        **返回值语义变了**（原本是"启动成功"）：现在启动链在后台跑，
-        这个过程本来就无法同步给出结论。返回 False 只表示"这一集找不到"
-        这类**立即**失败；真正的启动结果由 `_on_launch_finished` 回传
-        （失败发 `failed`，成功发 `message`）。
-
-        QML 侧不需要知道这个差别 —— 它只把 `false` 当"点了没反应"，
-        而"找不到该集"正好属于这种；其余情况它会收到状态栏提示。
-
-        **为什么必须异步**：见 `_LaunchWorker` 的说明 ——
-        启动链里串着十几秒 `time.sleep`，跑在 UI 线程上会把界面冻住。
+        启动链在后台跑，无法同步给出结论：False 只表示"这一集找不到"这类
+        立即失败，真正的结果由 `_on_launch_finished` 回传（失败发 `failed`）。
+        异步的原因见 `_LaunchWorker`。
         """
         ep = self._find_episode(episode_id)
         if ep is None:
@@ -297,17 +268,11 @@ class PlayerBridge(QObject):
     @Slot(str, int, int, str)
     def logNextEpisodeClick(self, subject_title: str, subject_id: int,
                             episode_id: int, hint: str) -> None:
-        """记录「在看」页点的是**哪一部**的「下一集」，以及那一集播不播得了。
+        """记录「在看」页点的是哪一部的「下一集」，以及那一集播不播得了。
 
-        **为什么绕到 Python 来记**：QML 里只有 `console.log`，而本应用没装
-        QtMessageHandler —— 那些输出只落在 stderr，**不进日志文件**。排查
-        "下一集播错集 / 点了没反应"时最需要的就是"哪一部、目标第几集"，
-        还得和 `LibraryBridge._next_episode` 里那几条带 `subject_id` 的记录
-        对得上，所以在那里记没用，得在这里。
-
-        `episode_id == 0` 表示算不出可播的下一集，`hint` 就是状态栏上显示
-        的那句原因（未入库 / 本地已看到最新 / 集号异常）—— 一并记下来，
-        用户说"点了没反应"时才不用猜是哪种。
+        绕到 Python 来记：QML 的 `console.log` 只进 stderr、不进日志文件，
+        而排查"下一集播错集"需要和 `LibraryBridge._next_episode` 的记录对上。
+        `episode_id == 0` 表示算不出可播的下一集，`hint` 是状态栏那句原因。
         """
         name = subject_title or "（未命名条目）"
         # 没入库的行 subject_id 是 0，这时不写「本地条目 0」（没意义，
@@ -322,11 +287,9 @@ class PlayerBridge(QObject):
 
     @Slot(int, str)
     def _on_launch_finished(self, episode_id: int, error: str) -> None:
-        """启动链的收尾（**在主线程执行**，见 _LaunchWorker 的说明）。
+        """启动链收尾（**主线程**执行，见 _LaunchWorker）。
 
-        只有真正开始播放之后才更新 `playing*` 状态、才开进度监控 ——
-        把这几步放在这里（而不是 `playEpisode` 里）才能保证"启动失败"的
-        情况下界面不会显示成"正在播放"。
+        状态更新与开监控都放这里，启动失败时界面才不会显示成"正在播放"。
         """
         if error:
             log.warning("播放失败 episode_id=%s: %s", episode_id, error)
@@ -373,10 +336,8 @@ class PlayerBridge(QObject):
     def wait_launch_workers(self, ms: int = 3000) -> None:
         """退出时等待进行中的**启动链**线程（QmlApp.shutdown 调用）。
 
-        **为什么必须等**：启动链里有 `subprocess.Popen` 与一串等待 ——
-        不等它就 close 数据库，随后 `_on_launch_finished`（主线程）会拿一个
-        已关闭的连接去查集数记录、刷一堆异常。而它的等待是有上限的
-        （最多十几秒），所以给一个上限、超时放弃即可。
+        不等就关库，随后 `_on_launch_finished` 会拿已关闭的连接查集数、刷异常。
+        启动链最长十几秒，所以给上限、超时放弃。
         """
         try:
             if self._launch_pool is not None and \
@@ -401,11 +362,9 @@ class PlayerBridge(QObject):
             log.exception("手动标记失败 episode_id=%s", episode_id)
             self.failed.emit(f"标记失败：{e}")
             return
-        # ---- 「自动完结」检查（v15）----
-        # 手动勾也可能是最后一集（比如用户补勾漏看的集）——
-        # 与播放自动标记走同一个入口（见 ProgressMonitor.maybe_complete_subject）。
-        # 查 episode 是 O(条目数) 的遍历（见 _find_episode 说明），
-        # 只在手动点击时发生一次，可接受。
+        # ---- 「自动完结」检查 ----
+        # 手动勾也可能是最后一集，与播放自动标记走同一入口；
+        # `_find_episode` 是遍历，但只在手动点击时跑一次，可接受。
         ep = self._find_episode(episode_id)
         if ep is not None:
             self._monitor.maybe_complete_subject(ep.subject_id)
@@ -414,14 +373,9 @@ class PlayerBridge(QObject):
     def recheckAutoComplete(self, subject_ids: list) -> None:
         """对这些条目重跑一次「整部看完 → 看过」的判定（本地条目 id 列表）。
 
-        唯一调用方是「动态页 → 上传」补传成功之后的钩子（`QmlApp` 把它接到
-        `InProgressBridge.set_upload_done_hook`）。为什么要它：`maybe_complete_subject`
-        现在有一道闸 —— **还有集没传到 Bangumi 就不改「看过」**（见那里），
-        而补传成功正是那道闸的放行时刻；但没有它就没有第二次触发点
-        （触发点是"看完一集"，那集早就看完了），条目会一直卡在「在看」✗。
-
-        判定口径仍然只在 `ProgressMonitor.maybe_complete_subject` 一处
-        （这里只负责转交 + 兜异常），别在这儿另写一套条件。
+        调用方只有「上传」补传成功后的钩子：`maybe_complete_subject` 要求
+        "集都传上去了"才完结，补传成功正是放行时刻；没有这个第二次触发点，
+        条目会一直卡在「在看」。判定口径只在 monitor 里，这里只转交。
         """
         for sid in subject_ids or []:
             try:
@@ -431,11 +385,7 @@ class PlayerBridge(QObject):
 
     # ---------- 内部 ----------
     def _resolve_subject_name(self, subject_id: int) -> str:
-        """查该集所属动漫的显示名（中文名优先，退回原名）。
-
-        查不到（条目刚被删等）返回空串 —— 状态栏会退化成只显示集信息，
-        不该因此报错或显示 "None"。
-        """
+        """查该集所属动漫的显示名（中文名优先，退回原名）；查不到返回空串。"""
         try:
             s = self._db.get_subject(int(subject_id))
         except Exception as e:          # pragma: no cover - 防御性
@@ -449,9 +399,7 @@ class PlayerBridge(QObject):
     def _format_episode_label(ep: Episode) -> str:
         """集号显示文本：附加内容用 `ep_label`，正片用「第 N 集」。
 
-        与详情页左列的规则保持一致（同一个文件在两处不该显示成不同的编号）。
-        集号去掉无意义的小数点（`3.0` → `第 3 集`），带小数的原样保留
-        （`12.5` 这种是"没识别成附加内容、被顺延编号"的文件）。
+        与详情页左列同规则，`3.0` → `第 3 集`，`12.5` 原样保留。
         """
         label = (getattr(ep, "ep_label", "") or "").strip()
         if label:
@@ -470,9 +418,8 @@ class PlayerBridge(QObject):
     def _find_episode(self, episode_id: int) -> Optional[Episode]:
         """按 episode_id 反查集数记录。
 
-        注意：Database 没有 `get_episode(id)`，需要遍历。
-        条目数通常几十、每季十几集，遍历成本可接受；
-        若以后条目上万，应给 episodes 加主键查询方法。
+        Database 没有按 id 取集的方法，只能遍历；条目与集数都在几十量级，
+        成本可接受，条目上万时应补一个主键查询。
         """
         try:
             for s in self._db.list_subjects():
@@ -490,34 +437,39 @@ class PlayerBridge(QObject):
     def _on_watched(self, episode_id: int) -> None:
         self.watched.emit(episode_id)
         self.message.emit(f"已自动标记看过：{self._playing_title}")
-        # 到达阈值后的可选动作（设置页「达到阈值后：退出播放器」）。
-        # 读配置而不是缓存：设置保存后立即生效，不用重启。
+        # 到达阈值后的可选动作（设置页「达到阈值后：退出播放器」）；
+        # 现读配置不缓存，改完设置立即生效。
         if self._config.getbool("monitor", "exit_player_on_trigger", False):
             self._exit_player_and_raise()
 
     def _exit_player_and_raise(self) -> None:
         """关掉 PotPlayer，并请求把主窗口提到最前（达到阈值时调用）。
 
-        找不到播放器窗口时**仍然提窗口**：此时多半是用户已经手动关掉了
-        播放器，本软件本来就该回到前面。
+        找不到播放器窗口时仍然提窗口 —— 多半是用户已手动关掉，本就该回到前面。
         """
+        # 阈值取 monitor 上**实际生效**的那个（`apply_config` 可能刚改过），
+        # 不是现读配置 —— 否则日志里的数与判定用的数可能不是同一个。
+        threshold = float(self._monitor.threshold)
+        pct = f"{threshold * 100:g}%"
         hwnd = find_potplayer_hwnd()
         if hwnd is None:
-            log.info("达到阈值，但未找到 PotPlayer 窗口，跳过关闭播放器")
+            log.info("达到阈值（%s），但未找到 PotPlayer 窗口，跳过关闭播放器",
+                     pct)
         else:
             try:
                 win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                log.info("达到阈值，已请求关闭 PotPlayer（hwnd=%s）", hwnd)
+                log.info("达到阈值（%s），已请求关闭 PotPlayer（hwnd=%s）",
+                         pct, hwnd)
             except Exception as e:      # pragma: no cover - 防御性
-                log.warning("关闭 PotPlayer 失败（hwnd=%s）：%s", hwnd, e)
-        self.raiseRequested.emit()
+                log.warning("关闭 PotPlayer 失败（阈值 %s，hwnd=%s）：%s",
+                            pct, hwnd, e)
+        self.raiseRequested.emit(threshold)
 
     def _on_monitor_stopped(self) -> None:
         """播放结束（监控停止）→ 通知界面刷新该条目的进度。
 
-        `subject_id` 取 `self._playing_subject_id` —— 它在播放开始时缓存
-        （见 `_on_launch_finished`）。0 表示拿不到（罕见），界面收到 0 时
-        仍可整体重取，不影响正确性。
+        subject_id 用播放开始时缓存的 `_playing_subject_id`；0 表示拿不到，
+        界面收到 0 时整体重取即可。
         """
         sid = int(self._playing_subject_id or 0)
         log.info("播放结束，通知界面刷新进度（subject_id=%s）", sid or "未知")
@@ -526,9 +478,8 @@ class PlayerBridge(QObject):
     def _on_subject_completed(self, subject_id: int, name: str) -> None:
         """整部看完已自动标记「看过」→ 状态栏提示 + 转发信号。
 
-        提示是必要的（自动动作必须让用户知道它发生了，否则表现为
-        "状态自己变了"）；转发给 qml_app 连 LibraryBridge.reload()，
-        让海报墙/在看页的状态标签立刻更新。
+        提示是必要的：自动动作不说一声，用户会以为"状态自己变了"。
+        信号由 qml_app 接到 `LibraryBridge.reload()` 刷新状态标签。
         """
         self.subjectCompleted.emit(subject_id, name)
         self.message.emit("《%s》每集都已看过，已自动标记为「看过」" % name)
