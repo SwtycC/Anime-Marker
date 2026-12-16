@@ -236,6 +236,10 @@ class QmlApp:
         # 根本进不了待传清单（见 Database.pending_uploads），补完才可能上传。
         self.refill_bridge.finished.connect(
             self.inprogress_bridge.kickAutoUpload)
+        # 补全补上 bangumi_ep_id 后，在看页的「待上传 / 缺集号」计数会变；
+        # 没触发补传（关自动上传 / 无 Token）时没有别的信号通知这一页。
+        self.refill_bridge.finished.connect(
+            self._on_refill_finished_refresh_inprogress)
         # 启动补偿那趟（扫「下完未扫描」记录）结束后，立刻接着查一次
         # 集标题、再补一次上次没传上去的观看记录 —— 三件事都在回答
         # "上次退出时有没有留下没做完的活"，放在同一时机，日志里也前后相邻。
@@ -308,6 +312,22 @@ class QmlApp:
         """
         self.refill_bridge.kick_after_startup()
         self.inprogress_bridge.kickAutoUpload()
+
+    @Slot(int, int)
+    def _on_refill_finished_refresh_inprogress(self, filled: int,
+                                               subjects: int) -> None:
+        """集标题补全补到行 → 刷新「在看」列表（见 finished 连线处）。
+
+        `reloadInProgress()` 只置脏标记并发信号，界面重算发生在 QML
+        下次读取 Property 时 —— 这里能确认的“成功”仅指调用本身没抛异常。
+        """
+        log.info("集标题补全补到 %s 条（%s 部），刷新「在看」列表",
+                 filled, subjects)
+        try:
+            self.library_bridge.reloadInProgress()
+            log.info("「在看」列表刷新已执行：缓存已置脏并发出 inProgressChanged")
+        except Exception as e:          # pragma: no cover - 防御性
+            log.warning("「在看」列表刷新失败：%s", e)
 
     @Slot(float)
     def _on_player_raise_requested(self, threshold: float) -> None:
