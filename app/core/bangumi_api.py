@@ -67,6 +67,10 @@ class BangumiAuthError(BangumiError):
     """Token 已过期 / 无效 / 权限不足（401/403）。"""
 
 
+class BangumiDisabledError(BangumiError):
+    """Bangumi 总开关已关闭（所有请求在发出前被拒绝）。"""
+
+
 class BangumiNotFound(BangumiError):
     """HTTP 404 —— 资源不存在。
 
@@ -463,10 +467,14 @@ class BangumiClient:
         # 只有少数端点要它（`-` 占位符在那里不生效，见 get_collection）；
         # 留空时由 `resolve_username()` 现解析并缓存。
         username: str = "",
+        enabled: bool = True,
     ) -> None:
         self.api_base = api_base.rstrip("/")
         self.timeout = timeout
-        # 是否配了 Token —— 决定"能不能写远端"。
+        # 总开关：关闭时所有请求在发出前被拒绝（最后一道防线；调用方
+        # 也会提前短路，避免启动线程 / 显示"正在拉取…"）。
+        self.enabled = bool(enabled)
+        # 是否配了 Token —— 凭据是否齐全，只决定需要登录的操作能否成功。
         # **不能用 `_api is None` 判断**：qml_app 无论有没有 Token 都会构造
         # 客户端（只是不带 Authorization 头），没这个标志就会 POST → 401 → 回滚，
         # 表现为"点了没反应"（见 bridges/library.setCollectType）。
@@ -568,7 +576,12 @@ class BangumiClient:
             return bgm_log.describe(int(sid))
         return ""
 
+    def _require_enabled(self) -> None:
+        if not self.enabled:
+            raise BangumiDisabledError("Bangumi 已关闭（请在设置页启用）")
+
     def _get(self, path: str, **params: Any) -> Any:
+        self._require_enabled()
         url = f"{self.api_base}{path}"
         label = self._subject_label(path, params)
         try:
@@ -607,6 +620,7 @@ class BangumiClient:
         **读超时不自动重试**：服务端可能已生效，重发前必须先核对远端
         （见 `bridges/inprogress._UploadWorker`）。
         """
+        self._require_enabled()
         url = f"{self.api_base}{path}"
         label = self._subject_label(path, {})
         try:
@@ -628,6 +642,7 @@ class BangumiClient:
         `read_only=True` 用于语义是读、方法却是 POST 的端点（搜索）：走读会话、
         允许重试；默认走写会话（读超时 / 5xx 不自动重发）。
         """
+        self._require_enabled()
         url = f"{self.api_base}{path}"
         # POST 的订阅 ID 在 body / 路径里，这里只处理路径形式（如标记单集已看）
         label = self._subject_label(path, {})

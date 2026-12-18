@@ -4,7 +4,7 @@ import QtQuick.Layouts
 import QtQuick.Effects
 import QtQuick.Window      // Screen.devicePixelRatio（封面解码尺寸用）
 
-// 手动匹配对话框（原 ui/match_dialog.py 的 QML 版）。
+// 手动匹配对话框
 //
 // 流程：
 //   打开 → 自动用「本地条目名」作为关键词搜一次 → 候选按匹配分排序展示
@@ -14,7 +14,6 @@ import QtQuick.Window      // Screen.devicePixelRatio（封面解码尺寸用）
 //   - 相关（score >= 60）      ：正常显示
 //   - 低分（0 < score < 60）   ：次要文字色
 //   - 被否决（<= -1000）       ：更淡 + 标「不相关」，但仍**可选中**
-//     （用户可能确实要一部名字不同的作品，不做硬拦截）
 Window {
     id: dlg
 
@@ -26,6 +25,7 @@ Window {
     property var results: []
     property int selectedIndex: -1
     property bool searching: false
+    property bool bangumiDisabled: false
 
     // 应用成功后通知外部刷新
     signal applied(int subjectId)
@@ -45,15 +45,22 @@ Window {
         dlg.subjectTitle = subjectTitle
         dlg.selectedIndex = -1
         dlg.results = []
+        var s = "true"
+        if (typeof settingsBridge !== "undefined" && settingsBridge)
+            s = String(settingsBridge.getValue("bangumi.enabled", "true")).toLowerCase()
+        dlg.bangumiDisabled = !(s === "true" || s === "1" || s === "yes")
         keywordField.text = typeof matcher !== "undefined" && matcher
                             ? matcher.defaultKeyword(subjectId) : ""
         dlg.show()
         dlg.raise()
         dlg.requestActivate()
-        doSearch()
+        if (!dlg.bangumiDisabled)
+            doSearch()
     }
 
     function doSearch() {
+        if (dlg.bangumiDisabled)
+            return
         if (typeof matcher === "undefined" || !matcher)
             return
         dlg.searching = true
@@ -111,10 +118,11 @@ Window {
         // ---- 状态行 ----
         Text {
             Layout.fillWidth: true
-            text: dlg.searching ? "搜索中…"
-                : (dlg.results.length > 0
-                   ? ("共 " + dlg.results.length + " 条结果（按匹配分排序）")
-                   : "没有结果")
+            text: dlg.bangumiDisabled ? "Bangumi 已关闭，无法搜索（请先在设置页启用）"
+                : (dlg.searching ? "搜索中…"
+                   : (dlg.results.length > 0
+                      ? ("共 " + dlg.results.length + " 条结果（按匹配分排序）")
+                      : "没有结果"))
             color: Theme.textTertiary
             font.pixelSize: Theme.fontSm
         }
@@ -291,6 +299,8 @@ Window {
 
     // ================= 动作 =================
     function applySelected() {
+        if (dlg.bangumiDisabled)
+            return
         if (dlg.selectedIndex < 0 || typeof matcher === "undefined" || !matcher)
             return
         var item = dlg.results[dlg.selectedIndex]

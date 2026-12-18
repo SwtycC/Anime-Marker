@@ -26,7 +26,8 @@ log = logging.getLogger(__name__)
 # 允许 QML 读写的键（点号分隔：section.key）—— 白名单，防止误写
 ALLOWED_KEYS = {
     # Bangumi
-    "bangumi.token", "bangumi.username", "bangumi.api_base", "bangumi.proxy",
+    "bangumi.enabled", "bangumi.token", "bangumi.username", "bangumi.api_base",
+    "bangumi.proxy",
     "bangumi.ep_timeline_count", "bangumi.auto_upload",
     "bangumi.auto_complete_watched",
     # 路径
@@ -61,6 +62,7 @@ ALLOWED_KEYS = {
 #
 #   `player.path` / `general.ls_path`
 FALLBACKS: dict[str, str] = {
+    "bangumi.enabled": "true",
     "bangumi.token": "",
     "bangumi.username": "",
     "bangumi.api_base": "https://api.bgm.tv",

@@ -1,26 +1,10 @@
 import QtQuick
 import QtQuick.Controls
 
-// 「上传」小窗：把**本地看过、Bangumi 还没标**的集批量补传（F21）。
-//
-// 流程：open() → `library.pendingUploads()` 取清单 → 勾选（可一键全选）
-//      → `inprogress.uploadEpisodes(ids)`（QThread，不卡界面）
-//      → 完成消息经 `inprogress.message` 回来 → 重新拉清单（传过的会消失）
-//
-// **一行 = 一集**，并写清「动漫名 · EP7 妈妈」：早期是按动漫一行的
-// 「碧蓝之海 第三季 · 1 集待传」，用户看不出待传的到底是哪一集 ✗
-// （实测反馈："小窗口写清楚哪一集，以及单集名字"）。改成逐集后，
-// 勾选单位也就是"这一集"，后端 `uploadEpisodes()` 按集处理 ✓
-//
-// **为什么放在动态页而不是「在看」页**：这条时间线才是"我看过什么"的完整
-// 视图；而"补传"本身就是"让本地记录变成 bgm"的动作 —— 用户是在看到某一行
-// 只有「本地」tag 时才想起来要传的。
-//
-// **勾选状态存在对话框的 `selected` 里（唯一真相）**，不放在各行的复选框上：
-//   ① 那个组件点击时内部会 `checked = ...` 赋值，外部给的绑定会被永久断开 ✗；
-//   ② ListView 只创建可见行的 delegate（虚拟化），把状态放行里的话
-//      「全选」只能覆盖到看得见的那几行 ✗（实测：屏幕外的行既不被勾上、
-//      也不计入已选数）。delegate 只在"创建时"和"集合变化时"各同步一次。
+// 「上传」小窗：把本地看过、Bangumi 还没标的集批量补传。
+// 一行 = 一集（动漫名 · EP7 · 集名）；勾选状态存在对话框的 selected 里（唯一真相）：
+// 复选框点击会断绑定，ListView 也只创建可见行 delegate，状态不能放在行里。
+// 放在动态页而非「在看」页：补传发生在看到某行只有「本地」tag 时。
 Window {
     id: dlg
 
@@ -33,13 +17,8 @@ Window {
     property string status: ""
 
     /// 勾选集合变了 → 各行的复选框据此把方框同步成当前状态。
-    ///
-    /// **为什么不是"对话框广播一个值、各行自己设"**（早期写法 ✗）：
-    /// ListView **只创建可见行的 delegate**（虚拟化），广播只能覆盖到看得见
-    /// 的那几行 —— 长列表下点「全选」，屏幕外的行既不会被勾上、也不计入
-    /// 已选数 ✗（实测：点全选后计数仍是 0，因为测试环境下一个 delegate 都没建）。
-    /// 现在**勾选状态存在对话框的 map 里**（唯一真相 ✓），delegate 在"创建时"
-    /// 与"集合变化时"各同步一次 ✓。
+    /// ListView 虚拟化、广播只能覆盖可见行，故状态存在 selected 里，
+    /// delegate 在创建时与集合变化时各同步一次。
     signal selectionChanged()
 
     width: 700
@@ -82,8 +61,7 @@ Window {
         dlg.selectionChanged()
     }
 
-    /// 全选 / 取消全选（按钮调用）。
-    /// **只改对话框里的集合**，不依赖任何 delegate 是否存在 ✓
+    /// 全选 / 取消全选：只改对话框里的集合，不依赖 delegate 是否存在。
     function checkAll(value) {
         var m = ({})
         if (value === true) {
@@ -253,15 +231,11 @@ Window {
                         objectName: "uploadDialogRow_" + modelData.episodeId
                         text: ""                      // 只取方框，文字另排（要对齐）
                         enabled: !dlg.uploading
-                        // 这里是**多选**（勾若干集一起传），用方框而不是开关：
-                        // 开关是"这一行的功能开/关"的语义，用在"挑哪几集"
-                        // 的清单上会让人误以为每行各有一个独立开关。
+                        // 多选用方框而非开关：开关语义是「本行功能开/关」。
                         variant: "checkbox"
 
-                        // **不能写 `checked: dlg.isChecked(...)` 这种绑定** ——
-                        // 组件点击时内部会 `checked = !checked` 赋值，绑定会被
-                        // 永久断开 ✗。改为"创建时 + 集合变化时"各同步一次：
-                        // 创建时这一句覆盖了新滚出来的行 ✓
+                        // 不能绑 checked：组件点击时内部赋值会永久断绑定；
+                        // 改为创建时 + 集合变化时各同步一次。
                         Component.onCompleted:
                             rowBox.checked = dlg.isChecked(modelData.episodeId)
                         onToggled: function (value) {
@@ -314,24 +288,26 @@ Window {
                 }
             }
 
-            // 空状态
+            // 空状态：有缺集号的集时不能说「都已同步」，那些集根本传不了（顶部黄字已报数量）。
             Text {
                 anchors.centerIn: parent
                 visible: dlg.items.length === 0
+                width: Math.max(0, list.width - 48)
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
                 text: dlg.uploading ? "上传中…"
-                                    : "没有需要上传的记录 —— 本地看过的都已同步到 Bangumi ✓"
+                      : (dlg.blockedCount > 0
+                         ? "没有可上传的记录 —— 能传的都已同步到 Bangumi；另有 "
+                           + dlg.blockedCount + " 集缺集号，无法上传"
+                         : "没有需要上传的记录 —— 本地看过的都已同步到 Bangumi ✓")
                 color: Theme.textTertiary
                 font.pixelSize: Theme.fontMd
             }
         }
 
         // ---- 底部：状态（左）+ 按钮（右）----
-        //
-        // **踩坑（别用 layoutDirection: RightToLeft + childrenRect 算宽度）**：
-        // 早期写成 RTL 的 Row、状态文字宽度取 `parent.width - childrenRect.width`
-        // —— 实测文字被排到了**窗口左边之外**（截图里只在左下角露出几个字母 ✗），
-        // 因为 RTL 下子项的 x 布局与这个宽度公式对不上。
-        // 现在按"左文字 + 右按钮"自然顺序排，宽度直接由两个按钮的宽度反推。
+        // 按自然顺序排，宽度由两个按钮宽度反推；
+        // 不要用 RTL + childrenRect 算宽度（实测文字会排到窗口左边之外）。
         Row {
             id: footer
             width: parent.width

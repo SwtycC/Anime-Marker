@@ -1,15 +1,7 @@
 """媒体库扫描 + Bangumi 匹配。
 
-核心改进（相对早期版本）：
-1. **递归下探到叶子目录**：支持「系列名/第X季/视频」与「系列名/剧场版/视频」结构。
-   纯容器目录（无直接视频、只有子目录）不产出条目。
-2. **多候选关键词 + 打分择优**：不再盲信搜索结果第一条。
-   打分逻辑见 app/core/matcher.py。
-3. **SP/OVA 归入所属季**：附属内容目录不下探，视频并入父条目，集数排在正片之后。
-4. **manual 记录保护**：用户**手动指定过 Bangumi 条目**的（match_state=
-   'manual' 且 bangumi_id 非空），重扫时不覆盖其 bangumi_id。未匹配的纯
-   本地条目（添加时没匹配、bangumi_id 为 NULL）不受这条保护 —— 重扫会
-   正常匹配并把数据补上（见 _process 里的判据说明）。
+递归下探到叶子目录（纯容器不产出条目），多候选关键词打分择优（见 matcher.py），
+SP/OVA 等附属内容归入所属季并排在正片之后；manual 且已匹配的条目不覆盖 bangumi_id。
 """
 
 from __future__ import annotations
@@ -49,16 +41,8 @@ _BRACKET_BLOCK_RE = re.compile(r"[\[【(（]([^\[\]【】()（）]*)[\]】)）]"
 # 中日文汉字（用于判断目录名是否携带作品名信息）
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-# 无意义的占位目录名（Windows「新建文件夹」、下载工具随手建的「New Folder」）。
-#
-# **为什么单独识别**：「青春猪头少年不会梦到兔女郎学姐」下的正片
-# 被放进了一个「新建文件夹」，于是这一层成了一个**独立条目** ——
-#   ① 关键词退化成「青春猪头少年 新建文件夹」，搜什么都搜不到；
-#   ② 父层（发布组目录）只剩 SP/菜单等附属视频，又成了另一条独立条目，
-#      两条撞到同一个 Bangumi 条目上互相覆盖（后写的那条会把前一条的
-#      集数 prune 掉）。
-# 这类目录只是"一层壳"，不含作品信息，应当**透明穿透**：视频并入父层，
-# 名字也绝不参与关键词（见 _walk 与 _build_keywords）。
+# 无意义的占位目录名（「新建文件夹」/「New Folder」）：不含作品信息，应透明穿透
+# （视频并入父层，名字不参与关键词，见 _walk 与 _build_keywords）。
 _JUNK_DIR_RE = re.compile(
     r"(?i)^\s*(新建文件夹|新建目录|未命名文件夹|未命名|new\s*folder|untitled(\s*folder)?)\s*$"
 )
@@ -68,7 +52,7 @@ def is_junk_dir(name: str) -> bool:
     """目录名是否为无信息的占位名（「新建文件夹」等）。"""
     return bool(_JUNK_DIR_RE.match(name or ""))
 
-# 常见发布组/字幕组/画质/**字幕语言**用词（用于判断括号内容是否为噪声）
+# 常见发布组/字幕组/画质/字幕语言用词（用于判断括号内容是否为噪声）
 _NOISE_OUTER_RE = re.compile(
     r"(?i)(字幕组|发布组|压制|招募|rip|raw|fps|bit|hevc|avc|aac|flac|mkv|mp4|"
     r"1080|720|2160|4k|web|bd|tv|chs|cht|gb|big5|jp|sc|tc|"
@@ -76,23 +60,16 @@ _NOISE_OUTER_RE = re.compile(
     r"合集|完全版|无修|無修|简日|繁日)",
 )
 
-# 符号分隔符：统一替换为空格，提高搜索命中率
-# 覆盖：「86 -不存在的战区-」「Fate/strange Fake」「Re：从零开始」「A·B」「A~B」
-# 注意不含「-」单独出现的情况（由 _EP_RANGE_RE / 收尾步骤处理）
+# 符号分隔符：统一替换为空格（「86 -不存在的战区-」「Fate/strange Fake」等）
 _SYMBOL_SEP_RE = re.compile(r"[/／\\：:；;、，,．・·〜～~｜|—–=＋+＆&！!？?。\u3000\s]+")
 
-# 通用词（"季数/形态"的说法，单独出现时不含任何作品名信息）。
-# 见 ScanWorker._is_season_only 的说明 —— 拿它们当关键词搜会命中一批
-# 无关条目并拿到高分（「Season」→ Futurama Season 6；「剧场版」→ 空之境界 各章）。
+# 通用词（季数/形态说法，单独出现时不含作品名信息，见 _is_season_only）
 _GENERIC_ONLY_RE = re.compile(
     r"(?i)^(season|part|movie|the\s*movie|剧场版|劇場版|电影|電影|"
     r"ova|oad|sp|特别篇|特別篇|总集篇|總集篇|合集|全集|complete)$"
 )
 
-# 纯季数/篇章标记（用于判断关键词是否"只有标记、没有作品名"）
-#
-# 「第X部分」**必须排在「第X部」前面**，否则「第二部」先被吃掉、只剩一个「分」，
-# 判不出"这是纯标记"。
+# 纯季数/篇章标记（「第X部分」必须排在「第X部」前，否则「第二部」会被吃掉只剩「分」）
 _SEASON_ONLY_RE = re.compile(
     r"第[一二三四五六七八九十\d]+部分"
     r"|第[一二三四五六七八九十\d]+(?:季|部(?!分))"
@@ -104,19 +81,10 @@ _SEASON_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 集数区间标记（如 01-23、48.5-72），出现在目录名里属于噪声
-# 不用 \b（点号会让边界失效），改用非数字断言
+# 集数区间标记（如 01-23、48.5-72），不用 \b（点号会让边界失效）
 _EP_RANGE_RE = re.compile(r"(?<!\d)\d{1,3}(?:\.\d+)?\s*[-~～]\s*\d{1,3}(?:\.\d+)?(?!\d)")
 
-# 孤立的**四位数**（年份、1080 这类画质参数残留），出现在目录名里属于噪声。
-#
-# **只删四位数，短的（0 / 00 / 86 / 2）一律留下**：早先删的是
-# 1~4 位，结果作品名本身带数字的目录全被削掉尾巴 ——
-#   「咒术回战 0」→「咒术回战」（于是匹配到了**第一季**）
-#   「机动战士高达 00」→「机动战士高达」
-#   「86 -不存在的战区-」→「不存在的战区」
-# 而真正需要清理的噪声（2021 年、1080p）**恰好都是四位**，收窄到四位即可。
-# 短数字在做关键词时并无害处：搜「咒术回战 0」照样能搜到正确条目。
+# 孤立的四位数（年份、1080 等画质残留）；短数字（0/00/86/2）可能是作品名，必须保留。
 _STANDALONE_NUM_RE = re.compile(r"(?<![\w.])\d{4}(?:\.\d{1,2})?(?![\w.])")
 
 # 拉丁文长片段阈值：超过则截断（目录名常带罗马字副标题/制作组信息）
@@ -132,53 +100,27 @@ EP_TOLERANCE = 3
 
 
 def _trim_latin_runs(text: str) -> str:
-    """处理中英混排的目录名。
-
-    目录名常见两种形态：
-    ① 「无职转生 Mushoku Tensei Isekai Ittara Honki Dasu」
-       → 罗马音是副标题，**中文名已足够独特**，罗马音反而降低搜索命中率
-    ② 「86 -不存在的战区- —Eitishikkusu—」「白圣女与黑牧师 Shiro Seijo to Kuro」
-       → 同理，只保留中文/数字部分
-
-    策略：若文本含 ≥2 个连续中文字符，则**只保留中日文字符与数字**，
-    丢弃拉丁片段（对 Bangumi 中文搜索更友好）；
-    否则（纯拉丁名，如「Fate strange Fake」）保留原文并做长度截断。
+    """处理中英混排的目录名：含 ≥2 个中文字符时只保留中文与数字（中文优先），
+    否则保留原文并截断过长的拉丁片段。
     """
     has_cjk = len(re.findall(r"[\u4e00-\u9fff]", text)) >= 2
     if has_cjk:
-        # **\u552f\u4e00\u7684\u90a3\u4e2a\u62c9\u4e01\u8bcd\u8981\u7559\u4e0b**\uff08\u5b9e\u6d4b\u8e29\u5751\uff0c\u673a\u52a8\u6218\u58eb\u9ad8\u8fbe GQuuuuuuX\uff09\uff1a
-        # \u76ee\u5f55\u540d\u300c\u673a\u52a8\u6218\u58eb\u9ad8\u8fbe GQuuuuuuX\u300d\u91cc\u7684 GQuuuuuuX **\u4e0d\u662f**\u7f57\u9a6c\u97f3\u526f\u6807\u9898\uff0c
-        # \u800c\u662f\u5b98\u65b9\u540d\u7684\u4e00\u90e8\u5206\uff08Bangumi \u6b63\u5f0f\u540d\u5c31\u53eb\u300c\u6a5f\u52d5\u6226\u58ebGundam GQuuuuuuX\u300d\uff09\u3002
-        # \u65e9\u5148\u4e00\u5f8b\u4e22\u5f03\uff0c\u5173\u952e\u8bcd\u53ea\u5269\u300c\u673a\u52a8\u6218\u58eb\u9ad8\u8fbe\u300d\u2014\u2014 \u4e8e\u662f\u5339\u914d\u5230 1979 \u5e74\u7684
-        # \u521d\u4ee3\u300c\u673a\u52a8\u6218\u58eb\u9ad8\u8fbe\u300d\uff0c\u6574\u90e8 GQuuuuuuX \u6d88\u5931\u5728\u521d\u4ee3\u91cc\u3002
-        #
-        # \u5224\u636e\uff1a**\u6574\u4e32\u62c9\u4e01\u5185\u5bb9\u53ea\u6709\u4e00\u4e2a\u8bcd**\u3002\u7f57\u9a6c\u97f3\u526f\u6807\u9898\u4e00\u5b9a\u662f\u591a\u8bcd\u7684
-        # \uff08Mushoku Tensei Ittara Honki Dasu / Shiro Seijo to Kuro\uff09\uff0c
-        # \u800c\u5355\u4e2a\u8bcd\u51e0\u4e4e\u603b\u662f\u4f5c\u54c1\u540d\u7684\u4e00\u90e8\u5206\uff08GQuuuuuuX\u3001Eitishikkusu\u3001SAO\uff09\u3002
+        # 整串拉丁内容只有一个词时保留：单个词通常是作品名的一部分
+        # （如「机动战士高达 GQuuuuuuX」），多词才是罗马音副标题。
         latin_words = _LATIN_WORD_RE.findall(text)
         lone_latin = latin_words[0] if len(latin_words) == 1 else ""
-        # 中文优先：丢弃罗马音副标题（如 Mushoku Tensei Isekai），
-        # 但保留**开头的短拉丁词**——它们常是作品名的正式组成部分：
-        #   「Re：从零开始的异世界生活」的 Re、「86 -不存在的战区-」的 86
-        # 中间/结尾的短词（to、Kuro 等）多为罗马音碎片，一并丢弃。
+        # 保留开头的短拉丁词（Re：从零开始、86 -不存在的战区-），中间/结尾的碎片丢弃
         head_match = re.match(r"^([A-Za-z]{1,4})\b", text.strip())
         head_word = head_match.group(1) if head_match else ""
 
-        # **紧贴数字的短拉丁词也要保留**：
-        # 「从Lv2开始无敌的原勇者候补」的开头是汉字「从」，于是 `Lv`
-        # 既不是 head_word、又被当成罗马音碎片删掉 → 关键词变成
-        # 「从 2开始无敌的原勇者候补」。而 Bangumi 的正式名是
-        # 「从**Lv2**开始…」，少这两个字母就**完全对不上**，只能靠词级
-        # 重合拿 20 分，总分 50 < 60 阈值 → 白白转人工。
-        # 这类「字母+数字」是作品名的正式组成部分（Lv2 / S2 / No.1 /
-        # 第2章 等），与 to / no / datta 这类纯字母碎片有本质区别，
-        # 判据就是**后面是否紧跟数字**。
+        # 紧贴数字的短拉丁词也保留（Lv2 / S2 / No.1 是作品名的一部分）
         glued_words = {
             m.group(1)
             for m in re.finditer(r"(?<![A-Za-z])([A-Za-z]{1,4})(?=\d)", text)
         }
 
         def _keep_short(m: re.Match) -> str:
+            """保留需要保留的拉丁词，其余替换为空格。"""
             word = m.group(0)
             if (head_word and word == head_word) or word in glued_words:
                 return word
@@ -187,19 +129,13 @@ def _trim_latin_runs(text: str) -> str:
             return " "
 
         kept = _LATIN_WORD_RE.sub(_keep_short, text)
-        # 保留必要的英文季数标记，避免「第3季」信息丢失。
-        # 注意：必须带上数字才保留（如「Season 3」「Part 2」「S4」），
-        # 否则会残留孤立的 "Season" 反而干扰搜索。
+        # 保留带数字的英文季数标记（Season 3 / Part 2），孤立词不保留
         extras: list[str] = []
         for m in re.finditer(r"(?i)\b(Season|Part)\s*(\d+)", text):
             extras.append(f"{m.group(1).capitalize()} {m.group(2)}")
         for m in re.finditer(r"(?i)\b(\d+)(?:st|nd|rd|th)\s+Season\b", text):
             extras.append(f"Season {m.group(1)}")
-        # 「S1」「S02」这类短季数标记。
-        #
-        # **注意不要把已保留的词再加一遍**：`S3` 的 `S` 紧贴数字，会被
-        # 上面的 `glued_words` 保留在主串里；这里若再无脑 append，
-        # 结果就是「鬼灭之刃 S3 S3」。故先检查主串是否已含它。
+        # 短季数标记 S1/S02：主串已含则不再追加，避免「鬼灭之刃 S3 S3」
         for m in re.finditer(r"(?i)(?<![A-Za-z])S(\d{1,2})(?![A-Za-z])", text):
             if m.group(0) not in kept:
                 extras.append(m.group(0))
@@ -207,10 +143,8 @@ def _trim_latin_runs(text: str) -> str:
         seen_x: set[str] = set()
         extras = [x for x in extras if not (x.lower() in seen_x or seen_x.add(x.lower()))]
         kept = re.sub(r"\s+", " ", kept).strip()
-        # 收尾：清掉因删词产生的孤立标点、连接符与孤立数字
+        # 收尾：清掉孤立标点与孤立四位数
         kept = re.sub(r"[\-~～—–!！?？.。]{1,3}", " ", kept)
-        # 同样**只删四位数**（理由见 _STANDALONE_NUM_RE）：短数字常常是作品
-        # 名的一部分（「咒术回战 0」「机动战士高达 00」），删了就再也对不上。
         kept = re.sub(r"(?<![\w.])\d{4}(?![\w.])", " ", kept)
         kept = re.sub(r"\s+", " ", kept).strip(" -_·・,，、:：")
         if extras:
@@ -218,6 +152,7 @@ def _trim_latin_runs(text: str) -> str:
         return kept or text
 
     def _cut(m: re.Match) -> str:
+        """截断过长的拉丁片段（按词边界）。"""
         run = m.group(0).strip()
         if len(run) <= MAX_LATIN_RUN:
             return run
@@ -230,14 +165,9 @@ def _trim_latin_runs(text: str) -> str:
 
 
 def _stem_of(name: str) -> str:
-    """取文件名主干，但**不把作品名里的斜杠当路径分隔符**。
-
-    Path('Fate/strange Fake').stem 会返回 'strange Fake'（丢掉 Fate），
-    因此仅在字符串确实是文件路径（含盘符或反斜杠、且不是作品名）时才用 Path。
-    """
+    """取文件名主干，但不把作品名里的斜杠当路径分隔符（Fate/strange Fake）。"""
     if re.search(r"[\\/]", name) and not re.search(r"[\\]", name):
-        # 只含正斜杠：可能是作品名（Fate/strange Fake），也可能是相对路径
-        # 判断依据：若首段是盘符或常见目录词，才当路径
+        # 只含正斜杠：首段是盘符或常见目录词才当路径
         first = name.split("/", 1)[0]
         if re.fullmatch(r"[A-Za-z]:", first) or first in ("", "."):
             return Path(name).stem
@@ -245,38 +175,30 @@ def _stem_of(name: str) -> str:
         return re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name)
     if re.search(r"[\\]", name):
         return Path(name).stem          # 真正的 Windows 路径
-    # **纯名字（目录名占绝大多数）：只去掉"形如扩展名"的尾巴，绝不能整段
-    # `Path().stem`** —— 它按**最后一个点**切，目录名里的点会被当成扩展名：
-    # （关于我转生变成史莱姆这档事\第三季）发布组目录
-    #   「[LoliHouse] Tensei Shitara Slime Datta Ken 3rd Season [48.5-72][…]」
-    # 被切成「… 3rd Season [48」，剩下的「[48」带着半个方括号进了关键词，
-    # 于是那条**整集都匹配不上**（靠一个 70 分的兜底凑合，标题全是文件名）。
+    # 纯名字只去掉形如扩展名的尾巴，不能整段 Path().stem（目录名里的点会被当扩展名）
     return re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name)
 
 
 def clean_title(name: str) -> str:
     """清洗文件夹/文件名，提取搜索关键词。
 
-    顺序很关键：先去完整括号块，再处理区间数字。
-    若先删区间数字，会破坏 `[...]` 的配对，导致括号残留。
+    顺序关键：先去完整括号块，再处理区间数字，否则会破坏括号配对。
     """
     s = _stem_of(name)
 
-    # ① 去掉「纯噪声」的括号块（[Sakurato]、[01-23 Fin]、【喵萌】等），
-    #    但若括号内是作品名本身（如「【我推的孩子】」）则只去括号、保留内容。
+    # ① 去掉噪声括号块；括号内是作品名时只去括号
     s = _strip_bracket_blocks(s)
 
-    # ② 符号归一化：把各类分隔符统一成空格，提高搜索命中率
-    #    「86 -不存在的战区-」「Fate/strange Fake」「Re：从零开始」等
+    # ② 符号归一化为空格
     s = _SYMBOL_SEP_RE.sub(" ", s)
 
-    # ③ 去掉裸露的集数区间（如「01-23」「48.5-72」，不带括号的情况）
+    # ③ 去掉裸集数区间
     s = _EP_RANGE_RE.sub(" ", s)
-    # ④ 去掉孤立数字（年份、集数残留）
+    # ④ 去掉孤立四位数
     s = _STANDALONE_NUM_RE.sub(" ", s)
-    # ⑤ 处理中英混排（中文优先，丢弃罗马音噪声）
+    # ⑤ 中英混排处理（中文优先）
     s = _trim_latin_runs(s)
-    # ⑥ 收尾：清理残留分隔符与空白
+    # ⑥ 收尾清理分隔符与空白
     s = re.sub(r"\s*[-~～]\s*$", "", s)
     s = re.sub(r"^\s*[-~～]\s*", "", s)
     s = re.sub(r"\s+", " ", s).strip(" -_.·・,，")
@@ -284,9 +206,9 @@ def clean_title(name: str) -> str:
 
 
 def _strip_bracket_blocks(text: str) -> str:
-    """去掉噪声括号块，但保留「括号本身就是作品名」的情况。
-    """
+    """去掉噪声括号块，但保留「括号本身就是作品名」的情况。"""
     def _repl(m: re.Match) -> str:
+        """括号块替换：像作品名的保留内容，否则丢弃。"""
         inner = m.group(1).strip()
         if not inner:
             return " "
@@ -318,89 +240,41 @@ _EP_CN_RE = re.compile(r"第\s*(\d+(?:\.\d+)?)\s*[话集回話]")
 # 「EP01」「E01」（要求前面不是字母，避免命中 MAD 里的随机串）
 _EP_EN_RE = re.compile(r"(?i)\bE[P]?\s*0*(\d+(?:\.\d+)?)\b")
 
-# 完结标记（可拼进各集数正则）：
-# 「[66END]」「66 END」「(12完)」「[25 Fin]」—— 完结集常在集数后跟标记。
-# **必须允许它**：数字正则原本要求"数字后面是边界/结尾"，
-# 而 [66END] 里 66 后面紧贴字母 END，三层正则全部失配 → 这一集解析不出
-# 集号，落进兜底桶被顺延成 max+0.5（Re:零 S3 的 66 集显示成 65.5）。
-# 注意标记后的边界检查（尾部 $ / 前瞻 (?![\w.])）仍然生效，所以
-# 「2 endings」这类普通英文单词不会误命中。
+# 完结标记（可拼进各集数正则）：END / FIN / 完 / 終 / 终；否则 [66END] 解析不出集号。
 _EP_END_MARK = r"(?:\s*(?:END|FIN|完|終|终))?"
 
-# 以数字结尾：整名就是数字（01.mkv）或「... - 01」「[01]」「 01」等。
-# 用 (?<!\d) 保证「12」整体被捕获（写成 [\s\-_\[\]]0*(\d+)$ 会切掉首位数字，
-# 把 12.mkv 解析成 2）。
+# 以数字结尾（01.mkv、- 01、[01]）；(?<!\d) 保证 12.mkv 不被切成 2
 _EP_TAIL_RE = re.compile(
     r"(?<!\d)0*(\d+(?:\.\d+)?)(?:v\d+)?" + _EP_END_MARK + r"\s*$",
     re.IGNORECASE)
-# 纯数字括号块：[01]、[01v2]、[66END]、（05）—— 发布组对集数的标准写法。
-# **括号内必须只有集数（可带 v2 版本号 / 完结标记）**，不能放宽成
-# "括号内含数字"：[AVC-8bit 1080p AAC] 会被抠出 8 / 1080 这类画质参数。
-# 注意这不能替代 _EP_MID_RE（它要求括号紧贴集数），两者取值范围不同。
+# 纯数字括号块 [01] / [01v2] / [66END]；括号内必须只有集数，否则会抠出画质参数
 _EP_BRACKET_RE = re.compile(
     r"[\[【(（]\s*0*(\d+(?:\.\d+)?)(?:v\d+)?\s*" + _EP_END_MARK + r"\s*[\]】)）]",
     re.IGNORECASE)
-# 括号里的**双集号**：`[01_73]`、`[01-73]`、`[01／73]`。
-#
-# 字幕组用它同时标"本季第 1 集 / 全系列第 73 集"（BeanSub 的
-# 史莱姆第四季就是 `[01_73]`…`[21_93]`）。**两个号都要当候选** ——
-# 到底哪个是官方集号取决于该条目在 Bangumi 上是不是连续编号，
-# 由 `_pick_ep_index` 拿官方集数表去挑。
-#
-# 上面那条 `_EP_BRACKET_RE` 接不住它（要求括号内只有数字，下划线会打断），
-# 结果整个第四季 21 集**一个集号都解析不出来**，全落进兜底桶显示成
-# 0.5 / 1 / 1.5… 标题也是文件名。
+# 括号里的双集号 [01_73]：本季第 1 集 / 全系列第 73 集，两个号都当候选由官方集数表挑
 _EP_BRACKET_PAIR_RE = re.compile(
     r"[\[【(（]\s*0*(\d+(?:\.\d+)?)\s*[_／/\-]\s*0*(\d+(?:\.\d+)?)"
     r"\s*(?:v\d+)?\s*[\]】)）]",
     re.IGNORECASE)
-# **分隔符后的集号**：`Title - 01`、`Title – 07` —— 字幕组最标准的写法之一。
-#
-# 与 `_EP_TAIL_RE` 互补：那条只管"数字在名字**末尾**"，而
-# 「... - 01 [WebRip 1080p HEVC-10bit AAC SRTx2]」里集号后面还跟着
-# 画质/编码标签，落不到尾部规则里，只能掉进 ⑥ 的"独立数字"（见那里）。
-#
-# 要求破折号**后面带空白**（`- 01`，不是 `-01`）：
-#   ① 真实写法几乎都带空格 —— 本库 1440 个文件名里，破折号后跟数字且
-#      数字后面不是字母的共 424 处，**全部**带空格；
-#   ② 不带空格的那些基本都是**发布组名**：`[UHA-WINGS＆YUI-7][Grand Blue]
-#      [01]...`（组名里的 7）、`AVC-8bit` / `HEVC-10bit`（数字后是字母）。
-#      放宽成 `-01` 会把组名里的 7、8 当集号提到 ①～⑤ 之前去 ✗。
+# 分隔符后的集号（Title - 01；破折号后必须有空白，避免把发布组名里的数字当集号）
 _EP_SEP_RE = re.compile(
     r"[-–—]\s+0*(\d+(?:\.\d+)?)(?:v\d+)?" + _EP_END_MARK + r"(?![\w.])",
     re.IGNORECASE)
-# 独立数字（前后都不是字母数字）：如「[01]」夹在括号中、「66END 1080p」
+# 独立数字（前后都不是字母数字）
 _EP_MID_RE = re.compile(
     r"(?<![\w.])0*(\d+(?:\.\d+)?)(?:v\d+)?" + _EP_END_MARK + r"(?![\w.])",
     re.IGNORECASE)
 
-# 「这是季数，不是集数」的前缀：Season 2 / S2 / 第2季 / 2nd Season 里的那个数字。
-#
-# **为什么必须排除**：文件名
-#     [Dynamis One] Ao Ashi Season 2 - 01 (Baha 1920x1080 AVC AAC MP4) [xxx].mp4
-# 里 `Season 2` 的 **2** 会被 `_EP_MID_RE` 当"独立数字"收进来，且它
-# **出现在 `- 01` 之前**，于是候选列表是 `[2.0, 1.0]`（顺序按出现位置）。
-# `_pick_ep_index` 的规则是"优先挑能对上官方集数表的候选" —— 而 `2.0`
-# 恰好在官方集数表里（第 2 集确实存在），于是**第 1 集的文件被配上了
-# 第 2 集的标题**。
-#
-# 只在**紧邻前缀**时才排除（`Season 2` 有空格、`S2` 无空格都算），
-# 不会误伤正常的集号（如 `- 01` 前面没有这类词）。
+# 「Season 2 / S2 / 第2季」的前缀：紧邻前缀的数字是季数不是集号
 _SEASON_PREFIX_RE = re.compile(
     r"(?i)(?:\bS(?:eason)?\s*$|第\s*$|\b\d+(?:st|nd|rd|th)\s+season\s*$)")
-# 「Season 2」里数字还可能在**后面**跟着 season（2nd Season 的顺序反之），
-# 这里再补一条后缀：`2nd Season` 的 `2` 后面跟的是 `nd Season`。
+# 同上，处理 2nd Season 这类序数后缀
 _SEASON_SUFFIX_RE = re.compile(r"(?i)^\s*(?:st|nd|rd|th)\s+season\b")
 
-# 括号块集数的可信度上限：
-# 「(2021) 01」里的年份、「[1080]」里的画质参数也会命中 _EP_BRACKET_RE。
-# 正片集数几乎不可能 ≥200（超长篇也多为重播编号），超过上限的一律不进
-# 括号层级 —— 它们仍会被 _EP_MID_RE 当低可信度候选捡回来，只是不再
-# 抢占高可信度位置。
+# 括号块集数的可信度上限（挡掉 (2021)、[1080] 这类年份/画质）
 _EP_BRACKET_MAX = 199.5
 
-# 附属内容关键词：命中即视为「非正片」，不参与集数编号（预告/菜单/OP/ED 等）
-# 说明：仅按文件名匹配，不影响目录级归并（目录归并见 matcher.is_extra_dir）
+# 附属内容关键词：命中即视为「非正片」，不参与集数编号（仅按文件名匹配）
 EXTRA_FILE_PATTERNS = [
     # NCOP / NCED / OP / ED（无字幕版）
     r"(?i)\bNC(OP|ED)\d*\b",
@@ -411,8 +285,7 @@ EXTRA_FILE_PATTERNS = [
     r"(?i)\bPreviews?\b", r"(?i)\bTeasers?\b", r"宣传影像", r"(?i)\bPV\s*\d*\b",
     r"(?i)\bCM\s*\d*\b", r"劇中ゲーム", r"剧中游戏",
     # 菜单 / 特典 / 花絮 / 舞台挨拶
-    # （Menu 不能用 \bMenu\b：`[Menu01_1]` 里 Menu 后面紧跟数字、没有词边界，
-    #  原写法接不住 —— 改成只要求**左边**不是字母数字。）
+    # Menu 不能用 \bMenu\b（[Menu01_1] 无词边界），改为只要求左侧不是字母数字
     r"(?i)(?<![a-z0-9])Menu",
     r"特典", r"花絮", r"访谈", r"舞台挨拶", r"舞台问候",
     r"(?i)\bMaking\b", r"(?i)\bInterview\b",
@@ -422,25 +295,7 @@ EXTRA_FILE_PATTERNS = [
 
 
 # ---- 附加内容（SP / OVA / NCOP / Menu / 特典…）识别 ----
-#
-# 这些都不是"正片集数"，而是**附加内容**，各自有独立的编号语义。
-# 常见写法：
-#    [DMG][OVERLORD_II][SP05][1080P]...       → 标签 SP05
-#    [DMG][OVERLORD][SP08 END][720P]...       → 标签 SP08
-#    [Group][Show][OVA01][1080p]...           → 标签 OVA01
-#    [Group][Show][OAD2][1080p]...            → 标签 OAD2
-#    [DMG]... NCOP3 [BDRip]...                → 标签 NCOP3
-#    [DMG]... NCED2 [BDRip]...                → 标签 NCED2
-#    [DMG]... WEB予告 #02 [BDRip]...           → 标签 WEB予告 #02
-#    [Group][Show][特典1]...                   → 标签 特典1
-#    [Group][Show][SP][1080p]...              → 无序号，按出现顺序补号
-#    [DMG]... Menu Vol.01 [BDRip]...          → 标签 Menu01
-#    [DMG&VCB]... [Menu01_1][Ma10p]...        → 标签 Menu01_1
-#    [DMG] 劇場版 ... Fine Menu-A [BDRip]...   → 标签 Menu-A
-#
-# **必须在正片解析之前判定**：`SP05` 里的 `05` 会被 `_EP_MID_RE` 命中，
-# 若先走正片分支，SP 会被当成第 5 集与正片撞号。Menu 同理 —— `Menu Vol.01`
-# 里的 `01` 也会被当集号
+# 必须在正片解析之前判定，否则 SP05 里的 05 会被当集数。
 _EXTRA_RE = re.compile(
     r"(?i)(?<![a-z0-9])"
     r"(?P<kind>"
@@ -451,46 +306,25 @@ _EXTRA_RE = re.compile(
     r"Menu|菜单|舞台挨拶|舞台问候|宣传影像|劇中ゲーム|剧中游戏|"
     r"Making|Interview"
     r")"
-    # **右边必须不能再跟字母**：`[Spy Room][01]` 里的
-    # 「Sp」命中了 `SP`，于是 12 集正片全被当成"SP 特典"编号成 SP1…SP12，
-    # 真正的集数 01~12 一个都认不出来。要求紧跟的不是字母即可；
-    # `SP01`/`SP 01`/`SP_01`/`SP` 这些正常写法都不受影响。
+    # 右侧不能再跟字母（否则 [Spy Room] 的 Sp 会命中 SP）
     r"(?![A-Za-z])"
-    # 序号与关键词之间可能有分隔符：`SP01`、`SP 01`、`WEB予告 #02`、`特典-1`；
-    # 「Menu Vol.01」还有一层 Vol. 前缀（标签里不带 Vol，统一成 Menu01）。
-    #
-    # **分隔符必须写进每个分支内部，不能放在分支外共享**：
-    # 若写成共享的 `[\s#\-_]*(?P<num>...)?`，贪婪的分隔符会把「Menu-A」的
-    # `-` 先吃掉，而 num 是**可选**的 —— 吃掉之后 num 匹配失败也整体成功，
-    # 引擎不会为可选组回头交还分隔符，字母分支永远轮不到（标签只剩 Menu）。
-    # 各分支自带分隔符 + 代码里再剥，才能都拿到。
+    # 分隔符必须写进每个分支内部：共享的可选分隔符会先吃掉 Menu-A 的 -，字母分支永远轮不到
     r"(?P<num>"
     r"[\s#\-_]*(?:Vol\.?\s*)[\s#\-_]*\d{1,3}(?:[._\-]\d{1,2})*"  # Vol 分支
     r"|[\s#\-_]*\d{1,3}(?:[._\-]\d{1,2})*"                       # 01 / 01_1 / 01-2
     r"|[\s#\-_]*\-[A-Za-z](?![A-Za-z0-9])"                       # Menu-A 的 -A
-    r")?"                                                        # （后面不能再跟
-)                                                                #   字母数字，防
-                                                                 #   "Menu Disc"）
+    r")?"                                                        # 后面不能再跟字母数字，防 "Menu Disc"
+)
 
-#: "单词型"关键词：显示时统一为首字母大写（menu → Menu）。
-#: 缩写型（SP/OVA/NCOP…）则统一全大写 —— 见 extract_extra_index。
+# "单词型"关键词统一首字母大写（menu → Menu）；缩写型全大写，见 extract_extra_index。
 _WORD_KINDS = ("menu", "making", "trailer", "preview", "teaser", "interview")
 
 
 def extract_extra_index(name: str) -> Optional[str]:
-    """从文件名提取「附加内容」的显示标签（如 `SP01` / `OVA2` / `NCOP3`）。
+    """从文件名提取附加内容显示标签（如 SP01 / OVA2 / NCOP3）；不是附加内容返回 None。
 
-    不是附加内容返回 None，交由正片逻辑处理。
-
-    无序号时返回**光秃的关键词**（如 `SP`、`特典`），由调用方按出现顺序
-    补号（`SP` → `SP1`、下一个 → `SP2`），避免多个无序号项互相覆盖。
-
-    排序用的数值另由 `extra_sort_index()` 给出（排在正片之后）。
-
-    **大小写按关键词的"惯例形态"归一**（v16）：`sp01` → `SP01`、`ova` →
-    `OVA`（缩写就该全大写）；但 `menu` / `making` 这类**单词**大写成
-    MENU/MAKING 反而难看 —— 统一成首字母大写（`Menu01` 而不是 `MENU02`，
-    Menu 文件几乎都是 title-case 写法）。全大写缩写原样保留。
+    无序号时返回光秃关键词，由调用方按出现顺序补号。
+    大小写按惯例归一：缩写全大写（SP/OVA），单词型首字母大写（Menu/Making）。
     """
     stem = Path(name).stem
     m = _EXTRA_RE.search(stem)
@@ -502,71 +336,44 @@ def extract_extra_index(name: str) -> Optional[str]:
         kind = low.capitalize()              # menu/MENU → Menu
     elif kind.isascii() and kind.islower():
         kind = kind.upper()                  # sp01 → SP01
-    # 序号归一：剥掉分支自带的分隔符，再剥掉 Vol. 前缀（Menu Vol.01 → 01）。
-    # **字母分卷的 -A 保留前导 -**：那是它显示形态的一部分（Menu-A ≠ MenuA），
-    # Vol 剥除对它无副作用（"-A" 不匹配 vol 前缀）。
+    # 剥掉分支自带分隔符与 Vol. 前缀；字母分卷的 -A 保留前导 -
     num = re.sub(r"(?i)^vol\.?\s*", "",
                  (m.group("num") or "").lstrip(" \t#"))
-    # 标签 = 原关键词 + 原序号（前导零保留）：`SP01`、`WEB予告02`、`特典1`、
-    # `Menu01`、`Menu01_1`、`Menu-A`
+    # 标签 = 关键词 + 序号（保留前导零）
     return f"{kind}{num}" if num else kind
 
 
 def extra_sort_index(label: str, pos: int, main_max: float) -> float:
-    """附加内容的**排序用数值**：排在正片之后，且彼此有序。
+    """附加内容的排序用数值：排在正片之后（main_max + 1000 + pos）。
 
-    参数：
-        label    —— `extract_extra_index` 给出的标签（仅用于日志/调试）
-        pos      —— 该文件在**已排序的附加内容列表**里的位置（1 起）
-        main_max —— 正片的最大 ep_index（附加内容一律排在它之后）
-
-    为什么用 `pos` 而不是标签里的序号：序号在不同类型间会重复
-    （`SP1` 与 `OVA1` 都是 1），用它排序会让两个不同类型的内容撞到
-    同一个槽位、顺序不稳定；`pos` 是列表里的唯一位置，天然有序。
-
-    为什么加 1000 的偏置：正片将来可能变多（长篇番 100+ 集），
-    直接把附加内容排在 `main_max + 1` 会与正片撞号；
-    偏置 1000 留足余量，且 1000 以内的附加内容数量足够。
+    用 pos 而非标签序号：不同类型间序号会重复（SP1 与 OVA1）；
+    加 1000 偏置给正片留余量。
     """
     return main_max + 1000 + pos
 
 
 def is_extra_file(name: str) -> bool:
-    """文件名是否为附属内容（预告/菜单/NCOP/PV 等），不应参与正片集数编号。
-
-    例：「… Menu Vol.01 …」「… WEB予告 #01 …」「… NCOP …」「… 初日舞台挨拶 …」
-    """
+    """文件名是否为附属内容（预告/菜单/NCOP/PV 等），不参与正片集数编号。"""
     stem = Path(name).stem if ("." in name and "\\" not in name) else name
     return any(re.search(p, stem) for p in EXTRA_FILE_PATTERNS)
 
 
 def extract_ep_candidates(name: str) -> list[float]:
-    """从文件名提取**全部**集数候选，按可信度从高到低排列。
+    """从文件名提取全部集数候选，按可信度从高到低排列。
 
-    调用方应拿候选列表去 Bangumi 官方集数表里对号（`_pick_ep_index`）：
-    能对上官方集数的候选才是真集数；对不上时退回最高可信度候选
-    （与旧行为一致，用于未匹配条目 / 接口缺数据的兜底）。
-
-    层级（从高到低）：
-      ① 「第X话/集/回」 —— 写法明确，唯一候选
-      ② 预告/菜单/NCOP/PV 等附属内容 → 无候选（不参与编号）
-      ③ EP01 / E01
-      ④ 数字结尾（01.mkv、- 01）
-      ⑤ 纯数字括号块 [01] / [01v2] / （05）
-      ⑤′ 括号里的双集号 [01_73] / [01-73]（两个号都收，见该正则）
-      ⑤″ 分隔符后的集号（Title - 01，见 _EP_SEP_RE）
-      ⑥ 其余独立数字（标题里的 86、裸写的 01 等）—— 兜底
+    调用方拿候选对 Bangumi 官方集数表消歧（_pick_ep_index）；层级：
+    ① 第X话/集/回  ② 附属内容→无候选  ③ EP01/E01  ④ 数字结尾
+    ⑤ 纯数字括号块  ⑤′ 双集号 [01_73]  ⑤″ 分隔符后集号  ⑥ 其余独立数字
     """
     stem = Path(name).stem
     cands: list[float] = []
 
-    # ① 明确的「第 X 话/集/回」写法 —— 可信度最高，直接定案
+    # ① 明确的「第 X 话/集/回」写法，可信度最高，直接定案
     m = _EP_CN_RE.search(stem)
     if m:
         return [float(m.group(1))]
 
-    # ② 附属内容（预告/菜单/NCOP/PV…）不参与编号，避免它们占掉 max_idx
-    #    导致后续 SP 顺延到更大的序号上（正片 6 → 6.5/7/7.5…）
+    # ② 附属内容不参与编号，避免占掉 max_idx
     if is_extra_file(stem):
         return []
 
@@ -580,47 +387,24 @@ def extract_ep_candidates(name: str) -> list[float]:
     if m:
         cands.append(float(m.group(1)))
 
-    # ⑤ 纯数字括号块（发布组标准命名，如 [01v2]）。
-    #    放在"数字结尾"之后：「[1080] 01.mkv」应取结尾的 01 而非画质 1080；
-    #    但必须放在"独立数字"之前：86 的案例里若先跑独立数字，
-    #    标题里的 86 会抢在 [01v2] 之前命中。
-    #    超过可信度上限的（1080 / 2021 这类画质参数、年份）跳过。
+    # ⑤ 纯数字括号块；在"数字结尾"之后、"独立数字"之前，超上限的跳过
     for m in _EP_BRACKET_RE.finditer(stem):
         val = float(m.group(1))
         if val <= _EP_BRACKET_MAX:
             cands.append(val)
 
-    # ⑤′ 括号里的双集号 `[01_73]`：两个号都收，由官方集数表挑（见该正则的说明）。
-    #     与上一条不重叠：[01] 里有不下划线、[01_73] 里有多余的号，互不匹配。
+    # ⑤′ 双集号两个号都收，由官方集数表挑
     for m in _EP_BRACKET_PAIR_RE.finditer(stem):
         for g in (1, 2):
             val = float(m.group(g))
             if val <= _EP_BRACKET_MAX:
                 cands.append(val)
 
-    # ⑤″ 分隔符后的集号（`Title - 01`，见 _EP_SEP_RE）。
-    #
-    # **为什么必须单独一层**：
-    #     [LoliHouse] Isekai Nonbiri Nouka 2 - 01 [WebRip 1080p ...]
-    # 标题自带的季号（`Nouka 2`）和真集号（`- 01`）都只能被 ⑥ 的
-    # "独立数字"收进来，而 ⑥ **按出现位置排序** —— 季号在前，候选是
-    # `[2.0, 1.0]`；`_pick_ep_index` 优先挑"能对上官方集数表"的，而第 2 集
-    # 当然存在 → 整季每一集都配上了第 2 集的集号与标题。
-    # `_SEASON_PREFIX_RE` 管不到它：那条只认 `Season 2` / `S2` / `第2季` /
-    # `2nd Season`，而这里是光秃秃的 `Nouka 2`。
-    # 把"跟在分隔符后的数字"提到 ⑥ 之前，`- 01` 就排在季号前面了。
+    # ⑤″ 分隔符后的集号提到 ⑥ 之前，否则季号（Nouka 2）会排在真集号（- 01）前
     for m in _EP_SEP_RE.finditer(stem):
         cands.append(float(m.group(1)))
 
-    # ⑥ 其余独立数字 —— 兜底，可信度最低，靠官方集数表消歧
-    #
-    # **但要先排除「季数」**：`Season 2` / `S2` / `第2季` 里的
-    # 数字会被本规则当候选捡回来，而且常常**排在真正的集号之前**
-    # （`Season 2 - 01` → 候选 `[2, 1]`）。`_pick_ep_index` 优先挑"能对上
-    # 官方集数表"的候选，季数往往也能对上（第 2 集当然存在）→
-    # **每一集都被解析成第 2 集**或整部偏移。
-    # 判据：数字紧跟在 `Season`/`S`/`第` 之后（可带空格），或紧跟
-    # `2nd/3rd… Season` 这类序数后缀。
+    # ⑥ 其余独立数字兜底，但排除 Season 2 / S2 / 第2季 里的季数
     for m in _EP_MID_RE.finditer(stem):
         before = stem[:m.start()]
         after = stem[m.end():]
@@ -634,12 +418,7 @@ def extract_ep_candidates(name: str) -> list[float]:
 
 
 def extract_ep_index(name: str) -> Optional[float]:
-    """单一集号（保留的旧接口）：取最高可信度候选。
-
-    新代码请改用 `extract_ep_candidates` + `_pick_ep_index` ——
-    标题带数字的作品名（86、11eyes…）必须靠官方集数表消歧，
-    单一值无法表达"这里有两个候选"。
-    """
+    """单一集号（旧接口）：取最高可信度候选；新代码用 extract_ep_candidates + _pick_ep_index。"""
     cands = extract_ep_candidates(name)
     return cands[0] if cands else None
 
@@ -647,11 +426,7 @@ def extract_ep_index(name: str) -> Optional[float]:
 def _pick_ep_index(
     candidates: list[float], ep_map: dict[float, dict]
 ) -> Optional[float]:
-    """从候选集号里挑出真集数：优先挑能对上官方集数表的那个。
-
-    对不上时（SP、接口缺集、未匹配条目没有 ep_map）退回最高可信度
-    候选 —— 与旧版行为一致，保证无接口数据时仍可编号。
-    """
+    """从候选集号里挑真集数：优先能对上官方集数表的，否则退回最高可信度候选。"""
     if not candidates:
         return None
     for c in candidates:
@@ -665,26 +440,10 @@ def _align_by_order(
     ep_map: dict[float, dict],
     number_matched: bool,
 ) -> tuple[list[tuple[float, Path]], bool]:
-    """官方集数与本地序号**完全对不上**但数量一致时，按顺序配对。
+    """官方集数与本地序号完全对不上但数量一致时，按顺序配对并改用官方序号。
 
-    做法：两个列表都按各自序号排好、数量又一致，那么第 k 个本地文件
-    就对应第 k 个官方集数，并把 **ep_index 改成官方序号** —— 与
-    Bangumi 网页、动态、订阅页「已看集数」的口径保持一致
-    （字幕组的 01 实际是官方第 51 话）。改号后 `ep_map.get(idx)` 顺理
-    成章命中，标题与 bangumi_ep_id 走正常回填路径，无需特判。
-
-    **触发条件必须同时满足**：
-      1. 有官方集数表（ep_map 非空 —— 未匹配条目没有）；
-      2. 本地正片数 == 官方正片数；
-      3. 按号匹配**一个都没命中**（number_matched=False）。
-         第 3 条是安全阀：只要有一部分按号对上了，说明两套编号大体
-         一致，对不上的少数派多半是 SP/特别篇 —— 此时按顺序硬配反而
-         会把已经正确的对应打乱（例如本地 03~06、官方 1/2/4/5，
-         4、5 按号命中是**正确**的，顺序配对却会错开）。
-
-    返回 `(配对后的列表, 是否发生了按顺序配对)` —— 后者写入
-    `subjects.ep_align`，详情页打开时会弹黄色提示「对应可能不准确」
-    （毕竟它是猜测，不是按号实锤）。
+    条件：有官方集数表、数量相等、按号一个都没命中（部分命中说明只是少数 SP 例外）。
+    返回 (配对后列表, 是否发生按顺序配对)。
     """
     if not ep_map or number_matched:
         return main_videos, False
@@ -743,24 +502,19 @@ class ScanCandidate:
     folder_path: Path
     video_files: list[Path]
     keywords: list[str] = field(default_factory=list)   # 多候选，按优先级排列
-    # **兜底关键词**：只在上面这些「具体候选」一个都没匹配上时才用（见
-    # `_build_keywords` 与 `_process` 的两遍搜索）。
+    # 兜底关键词：具体候选全没匹配上时才用
     fallback_keywords: list[str] = field(default_factory=list)
     series_name: str = ""                               # 所属系列（用于聚合展示）
     bangumi_name: str = ""                              # 匹配到的 Bangumi 名称（日志用）
 
     @property
     def primary_keyword(self) -> str:
+        """首选关键词。"""
         return self.keywords[0] if self.keywords else ""
 
     @property
     def display_name(self) -> str:
-        """本地展示名：清洗后的「系列名 + 当前层次名」。
-
-        用于 pending 条目的占位标题（尚无 Bangumi 名称时）。
-        当当前层清洗后为空（下载工具多建的打包层），回退用原始目录名，
-        避免多条条目重名。
-        """
+        """本地展示名：清洗后的「系列名 + 当前层次名」，用于 pending 占位标题。"""
         current = clean_title(self.folder_path.name)
         if self.series_name and self.folder_path.name != self.series_name:
             if current and current not in self.series_name:
@@ -781,26 +535,11 @@ class ScanWorker(NamedThread):
     log_message = Signal(str)
     finished_ok = Signal()
     failed = Signal(str)
-    # 某个条目的**联网匹配失败**（超时/断网/被阻断），携带 (名称, 原因摘要)。
-    #
-    # 与 `failed` 的区别：`failed` 是整个扫描任务挂掉（不会走到这里）；
-    # 这里是"扫描正常跑完，但这一条没匹配上，且原因是网络" ——
-    # 条目标签是 `pending`（待人工确认），但用户更需要知道的是
-    # "这次是网没通"，而不是去手动挑条目。见 _process 里的用法。
+    # 某条目的联网匹配失败：(名称, 原因摘要)；与 failed 区分（扫描本身没挂）
     match_failed = Signal(str, str)
-    #: 因连续网络失败提前中止：(已处理, 总数, 原因)。
-    #:
-    #: 与 `failed` 区分：`failed` 表示"扫描挂了"；这里是"网络不通，但已经
-    #: 把发现的条目**全部按本地条目（pending）入库**"——界面应正常刷新
-    #: 海报墙，而不是当成错误。见 bridges/scanner.py 的 _on_scan_aborted。
+    # 因连续网络失败提前中止：(已处理, 总数, 原因)；剩余条目已按 pending 入库
     aborted = Signal(int, int, str)
-    # 某个条目**被写成待确认（pending）**：携带 (名称, 原因)。
-    #
-    # **为什么需要它**：桥接层原先靠"日志文本里是否含
-    # 「待手动确认」"来计数 `_pending` —— 属于把展示用的字符串当成协议。
-    # 后来给网络失败单独发了一条文案不同的日志（"⚠ 联网匹配失败"），
-    # 计数便**静默漏掉**了这类条目：界面显示"待确认 0"，可库里明明
-    # 多了一条 pending。现在改为**显式信号**，与文案解耦。
+    # 某条目被写成待确认：(名称, 原因)；计数走信号而非日志文本
     item_pending = Signal(str, str)
 
     def __init__(
@@ -818,55 +557,35 @@ class ScanWorker(NamedThread):
         extra_numbering: bool = True,
         no_match: bool = False,
     ) -> None:
+        """初始化扫描任务。"""
         super().__init__()
         self.library_paths = [Path(p) for p in library_paths]
         self.api = api
         self.db = db
-        # 不做 Bangumi 匹配（「添加动漫」在未填 Token 时由 QML 传 True）：
-        # 跳过全部网络搜索，直接把目录里的视频作为本地条目入库。
-        # 见 bridges/scanner.addFolder 分支。
+        # 不做 Bangumi 匹配（Bangumi 关闭或取消勾选）：跳过全部网络搜索
         self.no_match = no_match
-        # 本次扫描**新建/更新**的 subject_id（按处理顺序）。
-        #
-        # 用途：`addFolder` 完成后要告诉 QML"刚加进来的是哪一条"，
-        # 以便直接跳详情页。worker 是独立线程，不能直接改桥接层属性，
-        # 因此在这里收集，由桥接层在 finished_ok 时读取。
+        # 本次扫描新建/更新的 subject_id，供桥接层在 finished_ok 时读取
         self.created_subject_ids: list[int] = []
-        # 附加内容**是否入库**（设置页「附加内容显示」开关，scanner.extra_show）。
-        #
-        # 关闭时：SP/OVA/NCOP/特典… 既不识别为附加内容、也**不落进兜底桶**
-        # —— 直接从本次扫描里剔除。这样它们既不出现在集数列表里，也不会
-        # 被顺延成「13.5 集」这种假集号（那种做法只是"换个方式显示"，
-        # 依然占着列表位置，用户要的是"彻底不出现"）。
-        # 排序值里的 max_idx 也因此只按正片算 —— 与剔除后的结果一致。
+        # 附加内容是否入库；关闭时直接剔除（不识别也不落兜底桶）
         self.extra_show = extra_show
-        # 附加内容独立编号（左列显示 `SP01`/`OVA01`/`NCOP3`…，排序排在正片后）。
-        # 关闭时走旧行为：落进兜底桶、在正片之后顺延 13.5/14/14.5…
-        # 见 config.DEFAULTS 的 extra_numbering 说明。
-        # 仅在上面的 extra_show 打开时才有意义（外层关了里面就无从谈起）。
+        # 附加内容独立编号（SP01/OVA01/NCOP3…）；仅 extra_show 打开时有效
         self.extra_numbering = extra_numbering
-        # 「单个重新扫描」（详情页的按钮）：只处理这一个目录，不遍历媒体库。
-        #
-        # **为什么复用整个 ScanWorker 而不是另写一条流程**：单扫与全扫
-        # 在"匹配 → 写库 → 填集数 → 打标记"上完全一致，差别只在**候选来源**。
-        # 另写一份必然与主流程漂移（集数对齐、别名、公司、tag 这些增量
-        # 迟早漏掉）。这里只替换候选来源，其余原样复用。
+        # 单目录重扫：只处理该目录，其余流程与全扫一致
         self.only_folder = Path(only_folder) if only_folder else None
         self.season_mode = season_mode
         self.season_display = season_display
-        # 官方序号对不上但数量一致时，是否允许按顺序兜底配对
-        # （设置页「集数按顺序对应」开关，scanner.ep_align_order）
+        # 官方序号对不上但数量一致时是否允许按顺序兜底配对
         self.align_by_order = align_by_order
         self.matcher = SubjectMatcher(
             api, season_mode=season_mode, accept_score=accept_score
         )
         self.matcher.accept_gap = accept_gap
-        #: 连续多少个条目因**网络/接口**原因失败就中止整轮扫描
-        #: （成功匹配、或"确实没匹配到"都会归零）。
+        # 连续多少个条目因网络/接口失败就中止整轮（成功或确实没匹配到都归零）
         self._max_network_failures = 3
         self._network_fail_streak = 0
 
     def run(self) -> None:
+        """执行扫描并发出 finished_ok 或 failed。"""
         try:
             self._run()
             self.finished_ok.emit()
@@ -875,6 +594,7 @@ class ScanWorker(NamedThread):
             self.failed.emit(str(e))
 
     def _run(self) -> None:
+        """遍历候选并逐个处理。"""
         candidates = list(self._collect_candidates())
         total = len(candidates)
         if total == 0:
@@ -898,9 +618,7 @@ class ScanWorker(NamedThread):
                 log.exception("处理失败 %s", cand.folder_path)
                 self.log_message.emit(f"  处理失败：{e}")
 
-            # 断网时继续跑没有任何收益：每条要等 ~13 秒。但也不能白跑 ——
-            # 剩下的条目**全部按 pending 入库**（名字取目录名、暂无封面），
-            # 海报墙立刻就能看到它们；联网后重新扫描会自动匹配补全。
+            # 连续网络失败即中止：剩余条目按 pending 入库，联网后重扫补全
             if self._network_fail_streak >= self._max_network_failures:
                 rest = candidates[i:]
                 for rest_cand in rest:
@@ -915,8 +633,8 @@ class ScanWorker(NamedThread):
 
     # ========== 一、目录遍历（递归下探） ==========
     def _collect_candidates(self) -> Iterable[ScanCandidate]:
-        # 单目录重扫：只从目标目录下探，且**直接以它为根**（不再要求它是
-        # 媒体库的子目录 —— 用户可能改过媒体库路径，旧条目仍应能单扫）。
+        """收集待扫描候选（全量遍历或单目录重扫）。"""
+        # 单目录重扫：直接以目标目录为根（不要求它是媒体库子目录）
         if self.only_folder is not None:
             folder = self.only_folder
             if not folder.exists():
@@ -931,14 +649,7 @@ class ScanWorker(NamedThread):
                     series_name="",
                 )
                 return
-            # **复算祖先上下文**（见 `_ancestor_state`）：
-            #
-            # 单扫不能像全扫那样从媒体库根逐层下探，但**必须把逐层下探
-            # 得到的那几个状态复算出来** —— series_name / title_hint /
-            # season_hint 三个都由"上层目录逐级传下来"，少算一层，关键词
-            # 就退化成半截罗马音（甚至只剩「第一季」），于是同一条目
-            # "重新扫描"的结果与"全库扫描"不一样：明明全扫能匹配上，
-            # 单扫却转人工。
+            # 复算祖先上下文，保证单扫与全扫得到相同的关键词
             series_name, title_hint, season_hint, depth = self._ancestor_state(folder)
             yield from self._walk(folder, series_name, depth,
                                   title_hint, season_hint)
@@ -968,26 +679,15 @@ class ScanWorker(NamedThread):
         title_hint: str,
         season_hint: Optional[int],
     ) -> tuple[str, str, Optional[int]]:
-        """进入 `directory` 这一层时，三个「向下传递」的状态各自怎么变。
-
-        `_walk` 每下一层调一次；**单条目重扫也复用它**（见
-        `_ancestor_state`）—— 两处必须是同一套规则，否则"重新扫描该条目"
-        与"全库扫描扫到该条目"会得出不同的关键词。
-        """
-        # 向下传递的系列名，分三种情况：
-        # ① 当前目录名像季数/篇章（「第二季」「剧场版 蕾塞篇」）→ 沿用上层系列名
-        # ② 当前目录名清洗后为空（纯噪声打包层，如「[KTXP][XX][01-12][BDRip]」）
-        #    → 沿用上层系列名，它是下载工具多建的一层，不构成新系列
-        # ③ 其余（「无职转生」「Fate」）→ 自己就是系列名
+        """进入 directory 这一层时，三个向下传递的状态如何变化（_walk 与 _ancestor_state 共用）。"""
+        # 系列名：像季数/篇章或清洗后为空 → 沿用上层；否则自己是系列名
         dir_clean = clean_title(directory.name)
         if is_season_like(directory.name, self.season_mode) or not dir_clean:
             next_series = series_name
         else:
             next_series = series_name or directory.name
 
-        # 向下传递的「作品名提示」（**与 series_name 不同，别合并**）：
-        # series_name 取的是**最顶层**目录名（用于详情页「同系列」切换），
-        # 而这里要的是**离叶子最近**、且确实像作品名的那一层。
+        # title_hint 取离叶子最近、像作品名的目录名（与 series_name 不同，别合并）
         if dir_clean and _CJK_RE.search(dir_clean) \
                 and not is_junk_dir(directory.name) \
                 and not is_season_like(directory.name, self.season_mode) \
@@ -996,9 +696,7 @@ class ScanWorker(NamedThread):
         else:
             next_title_hint = title_hint
 
-        # 向下传递的「季数提示」：目录名里写着的「第几季」一路带到叶子。
-        # 与 title_hint 正交 —— 目录名可以同时是作品名（title_hint）和
-        # 季数（如「第二季」本身没有作品名，但它贡献 season_hint）。
+        # season_hint：目录名里的季数一路带到叶子
         anc_season = extract_season(directory.name, self.season_mode)
         next_season_hint = anc_season if anc_season is not None else season_hint
         return next_series, next_title_hint, next_season_hint
@@ -1006,13 +704,10 @@ class ScanWorker(NamedThread):
     def _ancestor_state(
         self, folder: Path
     ) -> tuple[str, str, Optional[int], int]:
-        """单条目重扫：复算「从媒体库根走到 `folder` 的父级」这段的传递状态。
+        """单条目重扫：复算从媒体库根到 folder 父级的传递状态。
 
-        返回 `(series_name, title_hint, season_hint, depth)`，正是
-        `_walk` 走到 `folder` 时**收在手里**的那四个值。
-
-        `folder` 不在任何媒体库路径下时（用户改过媒体库路径、旧条目仍能
-        单扫）无法复算，退回旧行为：目录名像季数就用父目录名当系列名。
+        返回 (series_name, title_hint, season_hint, depth)；folder 不在任何媒体库下时
+        退回旧行为（目录名像季数就用父目录名当系列名）。
         """
         for root in self.library_paths:
             try:
@@ -1021,16 +716,14 @@ class ScanWorker(NamedThread):
                 continue
             series_name, title_hint, season_hint = "", "", None
             cur = root
-            # 走到 folder 的**父级**为止：folder 自己的那一层由 _walk 处理
-            # （它才是最终调 `_build_keywords` 的那一层）。
+            # 走到 folder 的父级为止，folder 自己的层由 _walk 处理
             for name in parts[:-1]:
                 cur = cur / name
                 series_name, title_hint, season_hint = self._descend_state(
                     cur, series_name, title_hint, season_hint)
             # 深度要和全库扫描一致：媒体库根的直接子目录是 depth=0
             return series_name, title_hint, season_hint, max(0, len(parts) - 1)
-        # 兜底（不在任何媒体库路径下，无法复算祖先链）：沿用旧判据 ——
-        # 目录名像季数/篇章时，父目录名就是系列名。
+        # 兜底：目录名像季数时父目录名就是系列名
         parent_hint = ""
         if is_season_like(folder.name, self.season_mode):
             parent_hint = clean_title(folder.parent.name)
@@ -1046,12 +739,9 @@ class ScanWorker(NamedThread):
         title_hint: str = "",
         season_hint: Optional[int] = None,
     ) -> Iterable[ScanCandidate]:
-        """递归下探：只在「叶子目录」产出条目。
+        """递归下探：只在叶子目录产出条目。
 
-        `title_hint` —— 从上层传下来的「最近一个像作品名的目录名」，供叶子
-        目录名无信息时兜底（见 _build_keywords 的 hint 说明）。
-        `season_hint` —— 同理，从上层带下来的「第几季」（取自目录名里的
-        「第二季 / S2 / Part 2」），叶子目录名说不出季数时补上。
+        title_hint / season_hint 由上层传入，叶子目录名说不出信息时兜底。
         """
         if depth > MAX_DEPTH or is_noise_dir(directory.name):
             return
@@ -1070,9 +760,7 @@ class ScanWorker(NamedThread):
                 if is_extra_dir(sub.name):
                     extra_dirs.append(sub)
                     continue
-                # 占位层（「新建文件夹」）：同样并入本层，且**不成为独立条目**。
-                # 判定必须在 sub_dirs 之前 —— 否则正片会被拆到另一条记录里，
-                # 与父层的 SP 条目撞到同一个 Bangumi 条目上互相覆盖。
+                # 占位层并入本层，不成为独立条目；判定须在 sub_dirs 之前
                 if is_junk_dir(sub.name):
                     junk_dirs.append(sub)
                     continue
@@ -1331,20 +1019,23 @@ class ScanWorker(NamedThread):
             if prev is not None and (prev.series_name or "").strip():
                 cand.series_name = prev.series_name.strip()
 
-        # 「添加动漫」在**没填 Token** 时的路径：完全不联网，直接把目录里的
-        # 视频作为本地条目入库（match_state="manual"，bangumi_id=NULL）。
-        #
-        # 注意这条路径建出来的条目**没有可保护的匹配结果**（见下面 manual
-        # 保护分支的判据）：用户后来填好 Token 再重扫，会走正常匹配流程把
-        # 数据补上，而不是被"已有手动匹配"挡回去。
-        #
-        # 为什么用 manual 而不是 pending：pending 的语义是"匹配过、但结果
-        # 需要人工确认"（详情页会出现「⚠ 匹配待确认，请点右上角重新匹配」
-        # 的提示）。而这里是用户**主动选择不匹配**，并没有失败的匹配要他
-        # 处理，套用 pending 会凭空多出一条待办提示。manual 表示"由用户
-        # 指定/认可的状态"，与详情页 buildMeta 的「已手动指定」文案一致。
+        # 不匹配 Bangumi 的路径（Bangumi 已关闭 / 添加动漫主动不匹配）：
+        # 完全不联网。已有匹配结果的条目**只更新本地集数**，保留原条目名、
+        # 封面、bangumi_id 等元数据；新条目才按纯本地条目入库。
         if self.no_match:
-            # 这里走 `upsert_local_subject`（按 folder_path 判重、写 NULL）。
+            existing = None
+            try:
+                existing = self.db.find_subject_by_folder(str(cand.folder_path))
+            except Exception:
+                existing = None
+            if existing is not None and existing.bangumi_id:
+                self.created_subject_ids.append(int(existing.id))
+                self.log_message.emit(
+                    f"  ✓ 已加入（保留原有匹配）：{existing.name_cn or existing.name or cand.display_name}")
+                self._fill_episodes(int(existing.id), None, cand)
+                return
+            # 未匹配过的新条目：`upsert_local_subject` 按 folder_path 判重、
+            # bangumi_id 写 NULL，状态 manual（不弹 pending 待办提示）。
             subject_id = self.db.upsert_local_subject(
                 folder_path=str(cand.folder_path),
                 display_name=cand.display_name,

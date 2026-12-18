@@ -339,22 +339,16 @@ Item {
     function collect() {
         var v = {}
         // Bangumi
+        v["bangumi.enabled"] = bangumiEnabledBox.checked
         var tokenNow = tokenField.text.trim()
         v["bangumi.token"] = tokenNow
-        // username 栏是只读的（由 Token 解析后回填，见 detectUsername）。
-        // 它**不直接从输入框提交**，但要处理"Token 变了"这一情况：
-        //
-        //   Token 可能换成了另一个账号 —— 此时旧的 username 必须一起清掉。
-        //
-        // 清空后在看页会自动走 `get_me()` 用新 Token 重新解析（见
-        // inprogress.resolve_username 的 fallback 分支）。
+        // username 栏只读、不直接提交；Token 换账号时必须清掉旧 username，
+        // 让在看页用新 Token 重新解析（inprogress.resolve_username）。
         var savedToken = root.getValue("bangumi.token", "")
         if (tokenNow !== savedToken) {
             v["bangumi.username"] = ""
         }
-        // 注意这里**不写 apiBaseField.text**：那一栏是只读的固定值，
-        // 但旧 config.ini 里可能存着用户早先填过的其它地址 —— 必须由
-        // 这里主动覆盖成官方地址，否则"界面上显示官方、实际还在用旧值"。
+        // 不写 apiBaseField.text：旧 config.ini 可能存着其它地址，须覆盖成官方地址。
         v["bangumi.api_base"] = "https://api.bgm.tv"
         v["bangumi.proxy"] = proxyField.text.trim()
         v["bangumi.ep_timeline_count"] = epTimelineField.value
@@ -368,8 +362,7 @@ Item {
         v["player.fullscreen"] = fullscreenShortcutField.value.trim()
         // 启动器
         v["launcher.enable_ls"] = enableLsBox.checked
-        // 录制组件暴露的属性名是 `value`（不是 `text`）——
-        // 录制结果已是规范格式（小写、+ 连接），只需去掉首尾空白
+        // 录制组件暴露的属性名是 value；结果已是规范格式，只需 trim。
         v["launcher.ls_shortcut"] = lsShortcutField.value.trim()
         v["launcher.fullscreen_settle"] = fullscreenSettleField.value
         // 监控
@@ -377,8 +370,7 @@ Item {
         v["monitor.trigger_threshold"] = thresholdField.value
         v["monitor.exit_player_on_trigger"] = exitPlayerOnTriggerBox.checked
         // 扫描
-        // 季数识别 / 多季展示**不再由界面提供**（改为固定方案，写在代码里），
-        // 因此不参与 collect —— 否则这里引用已删除的控件会直接报错。
+        // 季数识别/多季展示不再由界面提供，故不参与 collect（否则引用已删控件会报错）。
         v["scanner.accept_score"] = acceptScoreField.value
         v["scanner.accept_gap"] = acceptGapField.value
         // 排名自动刷新间隔（0 = 关闭；海报墙排序面板里仍可手动刷新）
@@ -388,40 +380,25 @@ Item {
         v["scanner.extra_numbering"] = extraNumberingBox.checked
         // qBittorrent
         v["qbittorrent.host"] = qbHostField.text.trim() || "127.0.0.1"
-        // 端口现在是**手打输入框**（不再是 NumberStepper），没有 min/max 兜底，
-        // 非法值得在这里拦住：非数字/空 → 回默认 8080（同上面 host 的写法），
-        // 越界 → 夹到 1..65535。注意提交的仍是**整数**（不是字符串）——
-        // _to_ini_text 会把整数值的浮点写成 "8080"，而字符串会原样写进去。
+        // 端口是手打输入框，无 min/max 兜底：非法/空回默认 8080，越界夹到 1..65535；
+        // 提交整数，_to_ini_text 会原样写成 "8080"。
         var port = parseInt(qbPortField.text.trim(), 10)
         v["qbittorrent.port"] = isNaN(port)
                                 ? 8080
                                 : Math.min(65535, Math.max(1, port))
         v["qbittorrent.username"] = qbUserField.text.trim()
         v["qbittorrent.password"] = qbPassField.text
-        // 按需启动（v14）：路径 + 开关
+        // 按需启动：路径 + 开关
         v["qbittorrent.exe_path"] = qbExeField.text.trim()
         v["qbittorrent.auto_start"] = qbAutoStartBox.checked
         // RSS
         v["rss.poll_on_start"] = rssPollOnStartBox.checked
         v["rss.poll_interval"] = rssPollField.value
         v["rss.auto_download"] = rssAutoBox.checked
-        // 界面 · 海报宽度
-        //
-        // **必须在这里补上**：这个键以前**只读不写** —— 字段的值
-        // 绑的是 `ui.poster_width`，白名单里也有它，但 collect() 从来不收集，
-        // 于是「改宽度 → 保存」什么也没写盘。后果有两个，都很像"没反应"：
-        //   ① 保存后 `save()` 会 `loadConfig()`，字段立刻被配置里的旧值
-        //      （200）刷回去；
-        //   ② 重开软件还是 200 —— 因为盘上从头到尾就是 200。
-        // 而 Python 侧 `_apply_saved_theme()` 是**从配置里读**这个值再灌给
-        // Theme 的，所以"点「保存」后立即重排"那句提示同样站不住。
-        //
-        // 不走「主题」那套即时保存（themeBridge）：主题是点一下就该变、没有
-        // "保存"语义；海报宽度要重排整个海报墙，按标签上写的**跟保存一起生效**。
+        // 必须收集此键：以前只读不写，保存后会被 loadConfig() 刷回旧值。
+        // 不走主题的即时保存：海报宽度要重排整个海报墙，随保存一起生效。
         v["ui.poster_width"] = posterWidthField.value
-        // 字体：空串 = 系统默认。保存后由 QmlApp._rebuild_services →
-        // FontBridge.apply_saved() 遍历窗口改 font.family（立即生效，
-        // 不是重启生效）。用户上传的字体族名同样存这里。
+        // 字体：空串 = 系统默认；保存后由 FontBridge.apply_saved() 立即生效。
         v["ui.font_family"] = root.getValue("ui.font_family", "")
         // 重复打开行为（单实例）：第二个进程读盘决定，保存后立即生效。
         v["ui.relaunch_behavior"] =
@@ -448,14 +425,14 @@ Item {
         settingsBridge.requestScan()
     }
 
-    /// 用「当前输入框里的 Token」解析 username 并回填到「用户 ID」栏。
-    ///
-    /// 必要性：`/v0/users/{username}` 要的是 username 而不是昵称，
-    /// 用户在设置页很难分辨该填哪个；一键解析能直接给出正确值。
-    ///
-    /// 注意传的是**输入框里的 Token** 而不是已保存的 Token ——
-    /// 否则用户改了 Token 但还没保存时会解析出旧账号。
+    /// 用输入框里的 Token 解析 username 并回填「用户 ID」栏。
+    /// /v0/users/{username} 要的是 username 而非昵称；传输入框值而非已保存值，
+    /// 否则改了 Token 未保存时会解析出旧账号。
     function detectUsername() {
+        if (!bangumiEnabledBox.checked) {
+            root.statusMessage("Bangumi 已关闭，请先启用后再检测")
+            return
+        }
         if (typeof inprogress === "undefined" || !inprogress) {
             root.statusMessage("桥接不可用，无法检测")
             return
@@ -464,10 +441,7 @@ Item {
             return                      // 防连点（请求本身要几秒）
         }
         root.detecting = true
-        // **异步**：早期这里同步等返回值，网络超时（没开代理时必然超时）
-        // 会把界面卡死十几秒。
-        // 结果由 inprogress.usernameResolved 信号回传，
-        // 见下方 Connections。
+        // 异步：同步等待会因网络超时卡死界面十几秒；结果由 usernameResolved 回传。
         root._pendingToken = tokenField.text.trim()
         inprogress.resolveUsername(root._pendingToken)
     }
@@ -477,37 +451,27 @@ Item {
         root.detecting = false
         if (ok) {
             usernameField.text = username
-            // 解析成功即落盘 —— username 栏已改为只读，不参与 collect()，
-            // 这里是它**唯一**的写入路径（见 collect 里的说明）。
-            //
-            // 顺带把 Token 也存了：用户往往是"填好 Token → 点检测"，
-            // 若只存 username 不存 Token，配置里就会出现"username 有值、
-            // Token 为空"的半成品状态。
-            //
-            // 用**一次批量提交**而不是两次 saveOne：后者会各弹一条
-            // 「已保存」提示、闪两下（saveOne 的注释里也说明了它只为
-            // "单个开关"设计）。这里只提交这两项，不会误保存别处
-            // 正在编辑的字段。
+            // 解析成功即落盘：username 栏只读、不参与 collect()，这是它唯一的写入路径。
+            // 顺带存 Token，避免出现「username 有值、Token 为空」；
+            // 一次 saveAll 批量提交，不误存别处正在编辑的字段。
             if (typeof settingsBridge !== "undefined" && settingsBridge) {
                 settingsBridge.saveAll({
                     "bangumi.token": root._pendingToken,
                     "bangumi.username": username
                 })
-                // 同步本地缓存：collect() 里靠 `savedToken` 判断"Token 是否
-                // 变化"，缓存不同步会让下次「保存」误判为"换了 Token"
-                // 而把刚解析出来的 username 又清掉。
+                // 同步本地缓存，否则下次 collect() 会误判 Token 变化而清掉 username。
                 root.setValue("bangumi.token", root._pendingToken)
                 root.setValue("bangumi.username", username)
             }
             root.statusMessage("已解析并保存：" + username
                                + (nickname ? "（" + nickname + "）" : ""))
         } else {
-            // 失败：红框警告 + 不清空原有值（用户可能只是网络抖动）
+            // 失败时保留原有值（可能只是网络抖动）
             root.showTokenError(message || "Token 校验失败")
         }
     }
 
-    /// 「检测」是否进行中（按钮禁用 + 文案变化，避免连点与"像卡住"）
+    /// 「检测」是否进行中（按钮禁用 + 文案变化）
     property bool detecting: false
     /// 本次检测使用的 Token（回传时写盘用，避免用户中途改了输入框）
     property string _pendingToken: ""
@@ -525,8 +489,7 @@ Item {
         errorToast.show(msg)
     }
 
-    // 红色错误提示：位置与「已解析并保存」那条粉色浮条**一致**
-    // （窗口顶部居中、距顶 14px，见 Main.qml 的 banner）。
+    // 位置与「已解析并保存」浮条一致（窗口顶部居中、距顶 14px，见 Main.qml 的 banner）。
     ErrorToast {
         id: errorToast
         objectName: "errorToast"
@@ -551,17 +514,9 @@ Item {
             policy: ScrollBar.AsNeeded
         }
 
-        // 点击设置页空白处：让当前聚焦的输入框（AppTextField / NumberStepper）
-        // 交出焦点、边框恢复原状 —— QML 里点击空白不会自动移走焦点。
-        //
-        // 实现要点（三条缺一不可）：
-        //   1. 必须是 Flickable 的**直接子项**：空白处的 press 被 Flickable
-        //      独占接收，挂在页面根上的 MouseArea / TapHandler 都收不到；
-        //   2. height 取 contentHeight（内容坐标系，铺满整个可滚动区域），
-        //      z:-1 压到表单之下 —— 点输入框 / 按钮时事件被它们拿走，
-        //      这个 MouseArea 收不到，焦点不会被误清；
-        //   3. onPressed 里**先清焦点再 accepted=false**：把事件交还给
-        //      Flickable，空白处拖拽滚动不受影响。
+        // 点击空白处让输入框交出焦点（QML 点击空白不会自动移走焦点）。
+        // 三条缺一不可：须是 Flickable 直接子项（空白 press 被它独占）；
+        // height 取 contentHeight 且 z:-1 压在表单之下；先清焦点再 accepted=false 交还拖拽。
         MouseArea {
             width: flick.width
             height: flick.contentHeight
@@ -572,9 +527,7 @@ Item {
             }
         }
 
-        // 「前往设置」入口的定位高亮框（revealField 放置，见函数说明）。
-        // Rectangle 本身不接收鼠标事件，盖在表单上不影响操作；
-        // z:10 压过内容层，边框用主题色 —— 与浮条/选中态同一套视觉语言。
+        // 「前往设置」定位高亮框（revealField 放置）；不接收鼠标事件，z:10 压过内容层。
         Rectangle {
             id: revealBox
             objectName: "settingsRevealBox"   // 诊断/探针用
@@ -607,9 +560,7 @@ Item {
                 }
             }
 
-            /// 通用兜底：给**没有内置 flash()** 的控件（文本框、步进器…）
-            /// 在内容坐标系里框出它的位置。
-            /// 这些控件本来就不占满整行，用自身 width/height 是准确的。
+            /// 给没有内置 flash() 的控件（文本框、步进器…）在内容坐标系里框出位置。
             function flashAt(pos, w) {
                 var pad = 8
                 var boxX = Math.max(content.x, pos.x - pad)
@@ -623,11 +574,8 @@ Item {
             }
         }
 
-        // 用 Column + 显式宽度，而不是 ColumnLayout。
-        //
-        // 原因：ColumnLayout 作为 Flickable 的直接子项时，其尺寸不由父级
-        // Layout 驱动，子项的 `Layout.fillWidth` 得不到有效约束 。
-        // 改用 Column + 每行显式 width 后布局稳定。
+        // 用 Column + 显式宽度而非 ColumnLayout：
+        // 后者作为 Flickable 直接子项时 Layout.fillWidth 得不到有效约束。
         Column {
             id: content
             objectName: "settingsContent"   // 诊断/探针用（revealBox 的横向边界）
@@ -766,8 +714,7 @@ Item {
                     }
                 }
 
-                // 重复打开（单实例）：由第二个进程读盘决定，见
-                // utils/single_instance.py 与 [ui] relaunch_behavior。
+                // 重复打开（单实例）：由第二个进程读盘决定，见 utils/single_instance.py。
                 FormRow {
                     width: parent.width
                     label: "重复打开"
@@ -791,8 +738,7 @@ Item {
                             root.getValue("ui.relaunch_behavior", "focus"))
                             === "second" ? "second" : "focus"
                         onSelected: function (value) {
-                            // 只改内存里的待保存值；点「保存」才写盘
-                            // （与字体、海报宽度同一语义）。
+                            // 只改内存待保存值，点「保存」才写盘。
                             root.setValue("ui.relaunch_behavior",
                                           String(value))
                         }
@@ -815,6 +761,21 @@ Item {
 
                 FormRow {
                     width: parent.width
+                    label: "启用 Bangumi"
+                    hint: "总开关：关闭后不再发起任何 Bangumi 请求（匹配、封面、"
+                          + "在看、上传等），本地记录与已有缓存照常可用"
+                    CheckBoxLine {
+                        id: bangumiEnabledBox
+                        objectName: "bangumiEnabledBox"
+                        checked: root.getBool("bangumi.enabled", true)
+                        text: checked
+                              ? "启用（关闭后所有功能仅本地运行）"
+                              : "已关闭（所有功能仅本地运行）"
+                    }
+                }
+
+                FormRow {
+                    width: parent.width
                     label: "Access Token"
                     helpAction: tokenDialog
                     AppTextField {
@@ -830,11 +791,8 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "用户 ID"
-                    // **只读**（与 API 地址同样的处理，见下方 apiBaseField）：
-                    // 该值由 Token 自动解析，不手填 —— 手填的 username 若
-                    // 与 Token 不属于同一账号，会出现"读别人的收藏、往自己
-                    // 账号写"的静默错位（见 inprogress.resolve_username 的
-                    // 说明），这是最难排查的一类问题。
+                    // 只读：username 由 Token 自动解析；手填值若与 Token 不属同一账号，
+                    // 会出现「读别人收藏、往自己账号写」的静默错位（见 inprogress.resolve_username）。
                     hint: "由 Token 自动解析，不可手填"
                     Row {
                         width: parent.width
@@ -852,10 +810,9 @@ Item {
                         AppButton {
                             id: detectBtn
                             anchors.verticalCenter: parent.verticalCenter
-                            // 进行中：禁用 + 改文案（请求最长 10s，
-                            // 没有反馈的话用户会以为点空了/卡死了）
+                            // 请求最长 10s，进行中禁用并改文案，避免像点空了
                             text: root.detecting ? "检测中…" : "检测"
-                            enabled: !root.detecting
+                            enabled: !root.detecting && bangumiEnabledBox.checked
                             onClicked: root.detectUsername()
                         }
                     }
@@ -864,10 +821,7 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "API 地址"
-                    // **只读**：程序只兼容 Bangumi 官方 API，不做镜像/自建
-                    // 服务端的适配 —— 允许改的话，用户填一个非官方地址后
-                    // 会得到各种难以归因的失败（字段缺失、鉴权方式不同、
-                    // 返回结构不一致），排查成本远高于"直接不让改"。
+                    // 只读：只兼容官方 API，允许改动会产生难以归因的失败。
                     AppTextField {
                         id: apiBaseField
                         objectName: "apiBaseField"
@@ -880,11 +834,8 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "代理"
-                    // 留空时应用会用**系统代理**（requests 会读 Windows 的
-                    // Internet 设置），所以"没填"不等于"没走代理"。
-                    // 直连失败最常见的原因是：代理客户端的**分流规则**把
-                    // bgm.tv 判给了直连（它是国内域名，常被国内规则集收录），
-                    // 此时换节点无用 —— 要让 bgm.tv 走隧道的规则才管用。
+                    // 留空 = 用系统代理（requests 读 Windows Internet 设置），故「没填」不等于直连；
+                    // 直连失败常因代理分流把 bgm.tv 判给直连（国内域名），换节点无用。
                     hint: "留空则用系统代理；若拉取失败，请确认代理客户端把 bgm.tv 走了代理而非直连"
                     AppTextField {
                         id: proxyField
@@ -898,16 +849,8 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "动态显示条数"
-                    // 这个数**只管显示**：动态页（本地 + Bangumi）首屏显示
-                    // 最近 N 条，向下滚动或点「加载更多」每次再追加一页
-                    // （一页至少 50 条）。
-                    //
-                    // **与同步范围彻底无关**：逐集记录的同步是"全量一次 +
-                    // 之后增量"（按收藏状态与水位判断该重拉哪几部），
-                    // 所以这里调大调小都不会多打或少打请求，也不会删数据。
-                    // 说明全部收进 `?` 弹窗（见 FormRow 的说明）。
-                    // 其中「0 = 关闭」原本是输入框右边的一行小字，也一并挪进来：
-                    // 它属于"这个值怎么理解"，与其余说明是同一类信息。
+                    // 只管显示：首屏最近 N 条，滚动/「加载更多」每页至少 50 条。
+                    // 与同步范围无关（同步按收藏状态与水位增量），调大调小不会多发请求或删数据。
                     hint: "「动态」页首屏显示最近 N 条，向下滚动可加载更多"
                           + "（同步范围不受影响）。\n\n"
                           + "0 = 关闭「动态」页的逐集记录。"
@@ -926,11 +869,8 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "自动上传"
-                    // 语义有两半：**看完那一刻立即同步** + **失败后自动补传**
-                    // （见 InProgressBridge.kickAutoUpload）。关掉之后：本地
-                    // 记录照写（来源 tag 只有「本地」），什么时候上传由
-                    // 「动态 → 上传」小窗决定 —— 差集与幂等由那边保证，
-                    // 所以关掉**不会丢记录**，只是延迟同步。
+                    // 看完立即同步 + 失败自动补传（InProgressBridge.kickAutoUpload）；
+                    // 关闭只延迟同步：本地记录照写，由「动态 → 上传」手动补传，不会丢。
                     hint: "看完一集后立即标记到 Bangumi；上传失败时（例如当时没开代理）"
                           + "会在启动、播放结束或改完设置后自动重试，直到传上去为止。\n\n"
                           + "关闭后只记本地，改用「动态 → 上传」手动补传 —— 记录不会丢。"
@@ -942,11 +882,8 @@ Item {
                     }
                 }
 
-                // 「自动完结」（v15）：在看页追的番，每集都看过后
-                // 自动把条目本身也标成「看过」，有 Token 时同步到 Bangumi。
-                // 触发点在"某一集被标看过"之后（播放看完 / 详情页手动勾都算），
-                // 判定是"看到第 N 集 ≥ 官方正片数"，不是"本地文件全看过"
-                // （本地常常缺集，按文件判会把追到一半的误判成看完）。
+                // 自动完结：每集都看过后把条目标成「看过」。判定是「看到第 N 集 ≥ 官方正片数」，
+                // 不按本地文件判（本地常缺集，会把追到一半的误判成看完）。
                 FormRow {
                     width: parent.width
                     label: "自动完结"
@@ -1004,9 +941,7 @@ Item {
                     label: "播放器"
                     // 说明走 FormRow 内置的 `?` 弹窗
                     hint: "本程序目前只支持 PotPlayer。\n\n"
-                    // 只读展示：**不用下拉**（只有一个选项，下拉没有意义，
-                    // 还会让人以为能切）。样式与只读的 AppTextField 一致：
-                    // 浅底色 + 次级文字，提示"不可改"。
+                    // 只读展示：只有一个选项，不用下拉；样式与只读 AppTextField 一致。
                     Rectangle {
                         width: parent.width
                         height: 34
@@ -1036,9 +971,7 @@ Item {
                         AppTextField {
                             id: playerField
                             objectName: "playerField"
-                            // 由 refreshPlayerFields() 回填
-                            // （不能直接绑 getValue：那样用户改了路径一保存
-                            //   就会被配置里的旧值刷掉，与其它行同一个道理）
+                            // 由 refreshPlayerFields() 回填；不能绑 getValue，否则保存后会被旧值刷掉。
                             width: parent.width - browsePlayerBtn.width - Theme.spacingMd
                         }
                         AppButton {
@@ -1166,8 +1099,7 @@ Item {
                     }
                 }
 
-                // 「全屏快捷键」已移到上面「路径」区的播放器档案里 ——
-                // 它跟播放器绑定，和路径必须成对改（见那里的说明）。
+                // 「全屏快捷键」在「路径」区的播放器档案里：与路径必须成对改。
 
                 FormRow {
                     width: parent.width
@@ -1229,7 +1161,7 @@ Item {
                         maximum: 1.0
                         step: 0.01
                         decimals: 3
-                        // 不写死宽度：与「全屏后等待」「轮询间隔」保持同宽
+                        // 不写死宽度：与相邻行保持同宽
                     }
                 }
 
@@ -1296,7 +1228,7 @@ Item {
                     }
                 }
 
-                // 排名 / 评分自动刷新。
+                // 排名自动刷新间隔。
                 FormRow {
                     width: parent.width
                     label: "排名刷新间隔"
@@ -1330,19 +1262,14 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "附加内容显示"
-                    // **最外层的附加内容开关**：关掉后 SP / OVA / NCOP /
-                    // 特典 / 予告… 这些文件在集数列表里**完全消失**
-                    // （不是"换个编号显示"，是整条记录都不写）。
-                    // 见 config.DEFAULTS 的 extra_show 与 ScanWorker 的说明。
-                    // 它同时是下面「附加内容独立编号」的**前提** ——
-                    // 关闭时那一行会置灰（见 extraNumberingBox 的 enabled）。
+                    // 最外层开关：关闭后附加内容整条不入库，extraNumbering 随之置灰。
                     hint: "关闭后 SP / OVA / NCOP / 特典等附加内容不显示在集数列表里"
                     CheckBoxLine {
                         id: extraShowBox
                         objectName: "extraShowBox"
                         checked: root.getBool("scanner.extra_show", true)
                         text: "启用（关闭后附加内容完全不显示，仅保留正片）"
-                        // 关闭时联动置灰下面的编号开关（见该行说明）
+                        // 关闭时联动置灰下面的编号开关
                         onToggled: function (checked) {
                             root.setValue("scanner.extra_show", checked)
                         }
@@ -1352,24 +1279,14 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "附加内容独立编号"
-                    // Bangumi 的集数接口只返回正片，所以 SP/OVA/NCOP 这类附加内容拿不到官方标题、
-                    // 只能用文件名。但至少给它们**正确的显示标签**：
-                    // 文件名写 `SP01` 就显示 `SP01`、写 `OVA01` 就显示
-                    // `OVA01`（前导零也保留），并排在正片之后。
+                    // Bangumi 集数接口只返回正片，附加内容只能用文件名做标签（SP01 / OVA01，保留前导零）。
                     hint: "SP/OVA/NCOP/特典等按文件名显示（SP01、OVA01…），排在正片之后"
                     CheckBoxLine {
                         id: extraNumberingBox
                         objectName: "extraNumberingBox"
                         checked: root.getBool("scanner.extra_numbering", true)
-                        // **联动置灰**：上面的「附加内容显示」一关，附加内容
-                        // 根本不会入库，这里选"怎么编号"就没意义了，因此
-                        // 禁用（CheckBoxLine 内部会整体降透明度 + 关掉鼠标
-                        // 事件，见其 `enabled` 处理）。值本身保留，等外层
-                        // 重新打开时原样恢复。
-                        //
-                        // 绑定读的是 `extraShowBox.checked`（控件当前状态）
-                        // 而不是 root.cfg 里的值：用户改了还没点保存时，
-                        // 置灰也应当立刻跟着变。
+                        // 外层关闭时置灰；值保留，重新打开即恢复。
+                        // 绑定控件当前状态而非已保存值，未保存时也能立即联动。
                         enabled: extraShowBox.checked
                         text: "启用（关闭后附加内容在正片之后顺延编号）"
                     }
@@ -1378,10 +1295,7 @@ Item {
                 FormRow {
                     width: parent.width
                     label: "集数按顺序对应"
-                    // 兜底配对（scanner._align_by_order）：官方序号与本地
-                    // 编号**完全对不上**、但集数数量一致时，按排序位置配对
-                    // 并改用官方序号。本质是"数量一致下的猜测"，没有按号
-                    // 匹配可靠 —— 命中的条目打开详情页会弹黄色提示。
+                    // 兜底配对（scanner._align_by_order）：数量一致下的猜测，命中条目详情页会提示。
                     hint: "本地编号与官方对不上但集数数量一致时按顺序配对；命中条目打开详情页会有黄色提示"
                     CheckBoxLine {
                         id: epAlignOrderBox
@@ -1415,13 +1329,8 @@ Item {
                     }
                 }
 
-                // 端口**不用 NumberStepper**：端口是个纯数字，
-                // 加减按钮在这里没用（1 步进从 8080 挪到 9090 要点 1000 下），
-                // 手打才是常态。样式与上面的「Web UI 地址」完全一致（同一个
-                // AppTextField），只是宽度只给够 5 位数的窄框。
-                //
-                // `selectAllOnFocus`：点进来整段选中，一敲即替换（同 NumberStepper，
-                // ）。取值与夹取在 collect() 里做。
+                // 端口用手打输入框而非 NumberStepper（步进跨端口不实用），宽度只留 5 位数；
+                // selectAllOnFocus 点进来整段选中；取值与夹取在 collect() 里做。
                 FormRow {
                     width: parent.width
                     label: "Web UI 端口"
@@ -1459,12 +1368,9 @@ Item {
                     }
                 }
 
-                // ---- 按需启动（v14）----
-                //
-                // 背景：qBittorrent 的 GUI 与 Web UI 是**同一个进程** —— 从托盘
-                // 「退出」后 Web UI 一起消失，本程序连不上，新集只能落成
-                // 「待确认」（不丢，但要手动点）。填了路径并开启后，下发前会
-                // 自动把它拉起来（见 QbClient.ensure_running）。
+                // ---- 按需启动 ----
+                // qBittorrent 的 GUI 与 Web UI 同进程，退出后连不上、新集只能待确认；
+                // 填路径并开启后，下发前自动拉起（QbClient.ensure_running）。
                 FormRow {
                     width: parent.width
                     label: "程序路径"
@@ -1485,8 +1391,7 @@ Item {
                             text: root.getValue("qbittorrent.exe_path", "")
                             width: parent.width - browseQbExeBtn.width
                                     - Theme.spacingMd
-                            // 不写 placeholder 示例路径——
-                            // 点「浏览…」选即可，示例反而像已填的值
+                            // 不写示例路径，避免看起来像已填值
                             placeholder: "点击「浏览…」选择"
                         }
                         AppButton {
@@ -1530,15 +1435,8 @@ Item {
                     hint: "定时抓取订阅源，按规则判定是否下发下载"
                 }
 
-                // 「启动时检查 / 自动轮询」开关。
-                //
-                // 它同时管两件事（原 `rss.poll_on_start` 只管第一件）：
-                //   ① 程序启动后**立刻**检查一次；
-                //   ② 之后按「轮询间隔」**周期性自动检查**。
-                // 关掉 = 完全不动手，只在你点「立即检查」时才抓一次 ——
-                // 这才符合"关了自动轮询"的直觉。若只关 ① 而保留 ②，
-                // 用户会看到"启动时没查，过 30 分钟却自己下了一堆"，
-                // 与"我把它关了"的预期相反。
+                // 自动轮询开关同时管「启动时检查」与「定时轮询」：
+                // 只关其一会让用户看到「关了还在自动下」，故一并关掉。
                 FormRow {
                     width: parent.width
                     label: "自动轮询"
@@ -1565,11 +1463,7 @@ Item {
                         step: 5
                         suffix: "分钟"
                         width: 180
-                        // **联动置灰**：自动轮询关掉时，间隔
-                        // 这个值就没有意义了 —— 留在可编辑状态会让用户
-                        // 改了却发现没反应。
-                        // 值仍然会随 collect() 一起保存，重新打开开关后
-                        // 原来设的分钟数还在，不用重设。
+                        // 自动轮询关闭时置灰；值仍随 collect() 保存，重开开关后原值还在。
                         enabled: rssPollOnStartBox.checked
                     }
                 }
@@ -1595,8 +1489,7 @@ Item {
         onCompleted: function (mode, family, name, fontId) {
             root.loadFontOptions()
             if (mode === "add") {
-                // 与原先的上传一致：添加成功后立刻在下拉里选中（内存值），
-                // 真正落盘 / 应用仍等用户点「保存」。
+                // 添加成功后立刻在下拉里选中（内存值），落盘仍等「保存」。
                 root.setValue("ui.font_family", String(family || ""))
                 root.statusMessage("已添加字体：" + name + "（点「保存」后生效）")
             } else {
@@ -1661,8 +1554,7 @@ Item {
                     color: Theme.accent
                     font.pixelSize: Theme.fontSm
                     elide: Text.ElideRight
-                    // 允许鼠标选中复制（TextEdit 才有 selectByMouse）
-                    // 这里用 Text + 一键打开按钮，更省事
+                    // 用 Text + 一键打开按钮，不引入 TextEdit 只为可选中复制
                 }
 
                 AppButton {
@@ -1710,8 +1602,7 @@ Item {
 
     // ==================== 底部操作栏（固定，不随滚动）====================
     //
-    // 关键：**不要用整条全宽的实色 Rectangle**。
-    // 现在改为只让按钮自身成为浮层，不铺背景。
+    // 只让按钮自身成为浮层，不铺整条全宽实色背景。
     Row {
         id: actionBar
         anchors.right: parent.right
