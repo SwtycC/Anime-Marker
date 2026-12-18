@@ -47,6 +47,9 @@ SetupIconFile=resources\app.ico
 SolidCompression=yes
 WizardStyle=modern dynamic
 CloseApplications=yes
+; 静默自动更新时只由下面的 /RELAUNCHAPP 重新拉起旧实例，避免 Restart Manager
+; 又拉起一份（虽然单实例互斥体会挡掉，但会多闪一次窗口）。
+RestartApplications=no
 ; VersionInfoVersion 需要 4 段（a.b.c.d），MyAppVersion 只有 3 段，故补 .0。
 VersionInfoVersion={#MyAppVersion}.0
 VersionInfoCompany={#MyAppPublisher}
@@ -72,6 +75,18 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#DoubleAmp(MyAppName)}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+// 应用内更新（/RELAUNCHAPP=1）：[Run] 那行带 skipifsilent，静默安装不会自动
+// 启动，装完在这里把新版本拉起来。
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and
+     (ExpandConstant('{param:RELAUNCHAPP|0}') = '1') then
+    ShellExec('', ExpandConstant('{app}\{#MyAppExeName}'), '',
+              ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode);
+end;
+
 // {app}\data 运行时才创建、不在 [Files] 里，卸载会残留；默认不删，避免升级/重装毁库。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var

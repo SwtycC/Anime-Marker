@@ -1,51 +1,52 @@
 """状态栏「更多」菜单的桥接层。
 
-菜单里五件事：检查更新 / 打开日志目录 / 帮助 / 关于 / 反馈问题。
-本类负责**能落到 Python 或系统那头的部分**（打开目录、打开链接、
-检查更新）；「关于」是个纯展示小窗，由 QML 自己管，不走这里。
+负责落到 Python 或系统那头的动作（打开目录/链接、检查更新）；「关于」小窗纯 QML。
+单独成类而非塞进 SettingsBridge：这些动作与配置无关，唯一的「状态」是检查更新结果。
 
-为什么单独一个桥接而不是塞进 `SettingsBridge`：那几个动作没有一个
-跟"配置"有关，塞进去会让那个类既管配置又管外链。这里只做"点一下就走"
-的动作，没有状态要维护 —— 唯一的"状态"是检查更新的结果。
+检查更新的两条路径反馈口径不同（见 checkUpdate / startInitialCheck）：
+  自动（每天第一次开软件后延迟一次）：只有查到新版才点亮菜单小红点，不弹窗、不动状态栏；
+    同一天再开不重复请求（见 update_check.auto_check_due）。
+  手动（用户点了）：任何时候都能查，且必须有回应。
 
-**检查更新的两条路径，反馈口径不同**（见 `checkUpdate` / `startInitialCheck`）：
-  自动（**每天第一次**开软件后延迟一次）：**只有"查到新版"才有动静**，
-    且只是点亮菜单里的小红点 —— 不弹窗、不动状态栏。每次开软件都冒一句
-    话太吵。同一天再开软件**不发这次请求**（记账见 update_check 的
-    `auto_check_due`），想查点「检查更新」。
-  手动（用户点了）：**必须有回应**，否则用户不知道点没点上，
-    且**任何时候都能查**，不受上面那条"一天一次"的限制。
+小红点一旦亮起就跨进程亮着：查到的版本号落在 config，开软件时直接还原
+（load_known_newer）—— 否则「今天已查过」会把红点一起弄丢。
 
-**小红点一旦亮起就跨进程亮着**：查到的版本号落在 config 里，开软件时直接
-还原（见 `load_known_newer`）—— 不然"今天已经查过，所以这次不查"会连带
-把红点也弄丢，用户当天再开一次软件就以为没更新了。
+**应用内更新**（仅打包版且发布资产里带 `AnimeMarker-Setup-*.exe`）：
+手动查到新版 → 发 `updatePrompt` 让 QML 打开更新小窗 → 下载（后台线程，
+可取消）→ SHA-256 校验 → 启动 Inno 静默安装并退出，由安装器重新拉起。
+资产缺失或开发态仍回退到"打开发布页"。
 """
 
 from __future__ import annotations
 
 import logging
 import platform
+from pathlib import Path
+from threading import Event
 
 from PySide6.QtCore import (
-    Property, QObject, QTimer, QUrl, QUrlQuery, Signal, Slot,
+    Property, QCoreApplication, QObject, QTimer, QUrl, QUrlQuery, Signal, Slot,
 )
 from PySide6.QtGui import QDesktopServices
 
 from app import __version__
 from app.core.config import Config
 from app.core.update_check import (
-    ISSUES_NEW, REPO_PAGE, UpdateInfo, auto_check_due, fetch_latest,
-    load_known_newer, mark_auto_checked, remember_latest,
+    ISSUES_NEW, RELEASES_PAGE, REPO_PAGE, UpdateInfo, auto_check_due,
+    fetch_latest, load_known_newer, mark_auto_checked, remember_latest,
 )
-from app.utils.paths import logs_dir, resource_path
+from app.core.updater import (
+    DownloadResult, clear_update_dir, download_installer, launch_installer,
+)
+from app.utils.paths import (
+    is_frozen, logs_dir, project_root, resource_path, update_temp_dir,
+)
 from app.utils.qt_thread import NamedThread, retire_worker
 
 log = logging.getLogger(__name__)
 
-#: 启动后隔多久做那次静默检查（毫秒）。
-#
-# 为什么要等：启动瞬间要加载界面、跑一次媒体库扫描、RSS 还可能立刻抓一轮
-# —— 这会儿再插一个网络请求只会让开机更慢。8 秒后各项都落了地再问。
+#: 启动后隔多久做那次静默检查（毫秒）。启动瞬间界面、扫描、RSS 都要抢资源，
+#: 8 秒后各项落地再发请求。
 INITIAL_DELAY_MS = 8000
 
 
@@ -56,14 +57,56 @@ class _UpdateWorker(NamedThread):
 
     def __init__(self, proxy: str = "", parent: QObject | None = None) -> None:
         super().__init__(parent)
-        #: 设置页「代理」里填的那个（空串 = 走系统代理）。**在 _start 里
-        #: 现读配置**，所以设置页改完不用重启，下一次检查就用新的
-        #: （同 scanner 的 accept_score 那套：每个 worker 启动时现读）。
+        #: 代理在 _start 里现读配置（空串 = 走系统代理），设置页改完不用重启。
         self._proxy = proxy
 
     def run(self) -> None:
         # fetch_latest 自己吞掉所有异常（见模块说明），这里不必再兜
         self.done.emit(fetch_latest(proxy=self._proxy))
+
+
+class _DownloadWorker(NamedThread):
+    """后台下载更新安装包并校验（见 updater.download_installer）。"""
+
+    progress = Signal(int, int)    # 已下载字节, 总字节（未知为 0）
+    done = Signal(object)          # DownloadResult
+
+    def __init__(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        expected_size: int = 0,
+        expected_digest: str = "",
+        expected_version: str = "",
+        proxy: str = "",
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._url = url
+        self._dest = dest
+        self._expected_size = expected_size
+        self._expected_digest = expected_digest
+        self._expected_version = expected_version
+        self._proxy = proxy
+        self._cancel = Event()
+
+    def cancel(self) -> None:
+        """请求中止下载；worker 在下一个分块处退出并清理半成品。"""
+        self._cancel.set()
+
+    def run(self) -> None:
+        result = download_installer(
+            self._url,
+            self._dest,
+            expected_size=self._expected_size,
+            expected_digest=self._expected_digest,
+            expected_version=self._expected_version,
+            proxy=self._proxy,
+            progress=lambda done, total: self.progress.emit(done, total),
+            cancel=self._cancel,
+        )
+        self.done.emit(result)
 
 
 class AppMenuBridge(QObject):
@@ -72,8 +115,14 @@ class AppMenuBridge(QObject):
     hasUpdateChanged = Signal()
     latestTagChanged = Signal()
     checkingChanged = Signal()
+    #: 手动检查到有新版、且可应用内更新 → 打开更新小窗（参数为远端版本号）
+    updatePrompt = Signal(str)
+    updateStateChanged = Signal()
+    updateProgressChanged = Signal()
     #: 给状态栏的一句话（检查更新的手动结果）
     statusMessage = Signal(str)
+    #: 需要用户立刻注意的错误（顶部提示条）
+    alertMessage = Signal(str)
 
     def __init__(self, config: Config, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -81,6 +130,7 @@ class AppMenuBridge(QObject):
         # （见 update_check 里那段说明）。
         self._config = config
         self._worker: _UpdateWorker | None = None
+        self._download_worker: _DownloadWorker | None = None
         # 上次运行查到的新版本号 → **开软件就先把红点还原出来**，
         # 不等今天的检查（今天多半不查了，见 startInitialCheck）。
         # 直接赋值、不发信号：这会儿 QML 还没绑上来，发也没人听。
@@ -92,14 +142,21 @@ class AppMenuBridge(QObject):
         self._pending_manual = False
         # 启动时那次静默检查的定时器（只在界面加载后由 startInitialCheck 启动）
         self._initial_timer: QTimer | None = None
+        # ---- 应用内更新状态（QML 更新小窗绑定）----
+        self._pending_info: UpdateInfo | None = None
+        self._installer_path: Path | None = None
+        #: "idle" | "downloading" | "ready" | "installing" | "failed"
+        self._update_state = "idle"
+        #: 0.0 ~ 1.0；总量未知时为 -1
+        self._update_progress = -1.0
+        self._update_error = ""
+        # 上次更新留下的安装包（可能已装完没用）——启动时清掉，别占着上百 MB
+        clear_update_dir()
 
     # ---------- 状态（QML 绑定用）----------
     @Property(bool, notify=hasUpdateChanged)
     def hasUpdate(self) -> bool:
-        """是否有比本地新的版本 —— 菜单项右侧那个小红点读它。
-
-        **亮着就一直亮**：值落盘，重开软件时由 __init__ 还原（见模块说明）。
-        """
+        """是否有比本地新的版本（菜单项小红点）；值落盘，重开软件由 __init__ 还原。"""
         return self._has_update
 
     @Property(str, notify=latestTagChanged)
@@ -117,13 +174,32 @@ class AppMenuBridge(QObject):
         """本地版本号（「关于」小窗用；与状态栏那份同源）。"""
         return __version__
 
+    @Property(str, notify=updateStateChanged)
+    def updateState(self) -> str:
+        """应用内更新状态：idle / downloading / ready / installing / failed。"""
+        return self._update_state
+
+    @Property(float, notify=updateProgressChanged)
+    def updateProgress(self) -> float:
+        """安装包下载进度（0.0 ~ 1.0；总量未知时为 -1）。"""
+        return self._update_progress
+
+    @Property(str, notify=updateStateChanged)
+    def updateError(self) -> str:
+        """下载或启动安装失败的原因（空串 = 没有错误）。"""
+        return self._update_error
+
+    @Property(bool, constant=True)
+    def installSupported(self) -> bool:
+        """当前是否打包运行（开发态可下载校验，但不允许原地安装）。"""
+        return is_frozen()
+
     # ---------- 打开动作 ----------
     @Slot(result=bool)
     def openLogsDir(self) -> bool:
         """打开日志目录。
 
-        **为什么值得单列一项**：日志在 `data/logs/`，普通用户根本找不到；
-        出问题时让他"把日志发我"是常态，一键打开省掉一轮来回。
+        日志在 data/logs/，普通用户找不到；出问题时一键打开省掉一轮来回。
         """
         path = logs_dir()
         ok = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
@@ -136,11 +212,8 @@ class AppMenuBridge(QObject):
     def openHelp(self) -> bool:
         """用系统默认程序打开随包的帮助文档。
 
-        **走系统浏览器而不是应用内渲染**：帮助是手写的 HTML，里面有表格
-        和排版；Qt 的 `Text.MarkdownText` 不支持表格，应用内渲染会散架。
-        而链接里放的是 `file://` 本地文件（随包发布、版本锁死），
-        **不会联网** —— 也不会像"指向线上文档"那样，让旧版软件点开看到
-        新版的说明。
+        走浏览器而非应用内渲染：帮助是手写 HTML，Qt 的 MarkdownText 不支持表格。
+        链接是随包的 file:// 本地文件，不联网，旧版软件也不会看到新版说明。
         """
         path = resource_path("help.html")
         if not path.exists():
@@ -158,10 +231,9 @@ class AppMenuBridge(QObject):
 
     @Slot(result=bool)
     def openIssues(self) -> bool:
-        """打开「新建 issue」页面，并**预填版本号与运行环境**。
+        """打开「新建 issue」页面，并预填版本号与运行环境。
 
-        预填不是锦上添花：反馈里最常见的就是"你什么版本、什么系统"，
-        让用户自己填一半人会漏。这里把已知的都带上，他只要写现象。
+        反馈里最常见的就是版本与系统，预填省得用户漏填，他只要写现象。
         """
         body = (
             "### 问题描述\n\n（请描述遇到了什么）\n\n"
@@ -172,9 +244,7 @@ class AppMenuBridge(QObject):
             f"- {platform.system()} {platform.release()}（{platform.version()}）\n"
         )
         url = QUrl(ISSUES_NEW)
-        # **用 QUrlQuery 而不是手拼 `?body=...`**：正文里有换行、中文、
-        # `#`/`&` 这些字符，手拼会拼出一个非法 URL（`#` 之后会被当成
-        # 锚点截断）。QUrlQuery 负责百分号编码。
+        # 用 QUrlQuery 而非手拼 ?body=：正文含换行、中文、#/&，手拼会得到非法 URL。
         query = QUrlQuery()
         query.addQueryItem("body", body)
         url.setQuery(query)
@@ -185,10 +255,9 @@ class AppMenuBridge(QObject):
     # ---------- 检查更新 ----------
     @Slot()
     def startInitialCheck(self) -> None:
-        """启动后延迟一次**静默**检查（由 QmlApp 在界面加载完成后调用）。
+        """启动后延迟一次静默检查（由 QmlApp 在界面加载完成后调用）。
 
-        **今天已经查过就整个不挂定时器**（而不是挂上去再空转）：连那 8 秒
-        的等待都省掉，日志里也留不下"其实什么也没做"的痕迹。
+        今天已查过就不挂定时器，连 8 秒等待与日志痕迹都省掉。
         """
         if not auto_check_due(self._config):
             log.info("今天已自动检查过更新，跳过（可手动「检查更新」）")
@@ -203,32 +272,162 @@ class AppMenuBridge(QObject):
     def checkUpdate(self) -> None:
         """用户点了「检查更新」——**一定要给回应**（见模块说明）。
 
-        有新版时**直接打开发布页**：菜单行本来就显示着远端版本号和小红点，
-        用户是在"已经看到有新版"的前提下点的这一下，再弹一个"要打开吗"
-        纯属多一次点击。
+        有新版且能应用内更新时打开更新小窗；否则回退到直接打开发布页。
         """
         self._start(manual=True)
 
+    # ---------- 应用内更新 ----------
+    @Slot()
+    def startUpdateDownload(self) -> None:
+        """开始下载新版本安装包（由更新小窗的「下载并安装」触发）。"""
+        info = self._pending_info
+        if info is None or not self._can_self_update(info):
+            self.statusMessage.emit("当前状态不支持应用内更新，请打开发布页下载")
+            return
+        if self._download_worker is not None and self._download_worker.isRunning():
+            return
+
+        name = Path(info.asset_name or f"AnimeMarker-Setup-{info.tag}.exe").name
+        if not name.lower().endswith(".exe"):
+            name = f"AnimeMarker-Setup-{info.tag}.exe"
+        dest = update_temp_dir() / name
+        clear_update_dir(keep=dest)
+        self._installer_path = None
+        self._set_update_state("downloading", progress=-1.0, error="")
+
+        # 代理现读，与检查更新同一口径（设置页改完不必重启）
+        worker = _DownloadWorker(
+            info.asset_url,
+            dest,
+            expected_size=info.asset_size,
+            expected_digest=info.asset_digest,
+            expected_version=info.tag,
+            proxy=self._config.get("bangumi", "proxy", ""),
+        )
+        worker.progress.connect(self._on_download_progress)
+        worker.done.connect(self._on_download_done)
+        worker.finished.connect(lambda: self._retire_download_worker(worker))
+        self._download_worker = worker
+        worker.start()
+
+    @Slot()
+    def cancelUpdateDownload(self) -> None:
+        """取消进行中的下载（已下好的安装包状态不受影响）。"""
+        w = self._download_worker
+        if w is not None and w.isRunning():
+            w.cancel()
+        if self._update_state == "downloading":
+            self._set_update_state("idle", progress=-1.0, error="")
+
+    @Slot(result=bool)
+    def installUpdate(self) -> bool:
+        """启动已下载的安装程序并退出本进程（装完由安装器自动重启）。"""
+        path = self._installer_path
+        if self._update_state != "ready" or path is None or not path.exists():
+            return False
+        if not is_frozen():
+            self._set_update_state(
+                "failed", progress=-1.0,
+                error="开发环境不支持一键安装，请打开发布页下载")
+            return False
+        try:
+            launch_installer(path, project_root())
+        except OSError as e:
+            log.warning("启动安装程序失败：%s", e)
+            self._set_update_state(
+                "failed", progress=-1.0, error=f"启动安装程序失败：{e}")
+            return False
+        self._set_update_state("installing")
+        self.statusMessage.emit("正在安装更新，程序将自动重启…")
+        # 留一点时间让小窗画出「正在安装」，再走正常退出流程（main.py 的 finally）
+        QTimer.singleShot(250, self._quit_for_install)
+        return True
+
+    def _quit_for_install(self) -> None:
+        """退出 Qt 事件循环，让 main.py 的 finally 执行正常 shutdown。"""
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.quit()
+
+    @Slot(result=bool)
+    def openReleasePage(self) -> bool:
+        """在浏览器打开发布页（更新小窗里的兜底入口）。"""
+        url = self._pending_info.url if self._pending_info else RELEASES_PAGE
+        return bool(QDesktopServices.openUrl(QUrl(url)))
+
+    def _can_self_update(self, info: UpdateInfo) -> bool:
+        """是否可走应用内更新：发布资产里有 https 安装包地址。
+
+        不要求打包运行：开发态也能进小窗下载/校验新包，只有原地安装
+        那一步需要打包态（见 installUpdate）。
+        """
+        return info.asset_url.startswith("https://")
+
+    def _set_update_state(
+        self,
+        state: str,
+        *,
+        progress: float | None = None,
+        error: str | None = None,
+    ) -> None:
+        """更新状态 / 错误 / 进度并按需发通知信号。"""
+        state_changed = False
+        if self._update_state != state:
+            self._update_state = state
+            state_changed = True
+        if error is not None and self._update_error != error:
+            self._update_error = error
+            state_changed = True
+        if state_changed:
+            self.updateStateChanged.emit()
+        if progress is not None and self._update_progress != progress:
+            self._update_progress = progress
+            self.updateProgressChanged.emit()
+
+    def _on_download_progress(self, done: int, total: int) -> None:
+        if self._update_state != "downloading":
+            return
+        progress = (done / total) if total > 0 else -1.0
+        if progress != self._update_progress:
+            self._update_progress = progress
+            self.updateProgressChanged.emit()
+
+    def _on_download_done(self, result: DownloadResult) -> None:
+        # 这里不摘 _download_worker：done 时线程还在跑，见 _retire_download_worker
+        if result.cancelled:
+            if self._update_state == "downloading":
+                self._set_update_state("idle", progress=-1.0, error="")
+            return
+        if result.ok:
+            self._installer_path = Path(result.path)
+            self._set_update_state("ready", progress=1.0, error="")
+            log.info("更新安装包下载并校验完成：%s", result.path)
+            return
+        log.info("更新安装包下载失败：%s", result.error)
+        self._set_update_state("failed", progress=-1.0, error=result.error)
+
+    def _retire_download_worker(self, w: _DownloadWorker) -> None:
+        """下载线程真正结束后摘引用（不能挂在 done 上，见 utils/qt_thread.py）。"""
+        if self._download_worker is not w:
+            return
+        retire_worker(self, "_download_worker", w)
+
     def _check_silently(self) -> None:
-        # **先记账、再发请求**：这次请求发出去了就算"今天的份"
-        # （失败也不重试的理由见 update_check 里那段说明）。
-        #
-        # 放在这里而不是 `_on_checked` 里：万一请求还没回来用户就关了软件，
-        # 今天也算查过 —— 否则反复开关软件会反复发请求，正是要避免的。
+        # 先记账、再发请求：请求发出就算今天的份（失败不重试，见 update_check）。
+        # 放在这里而非 _on_checked：用户中途关软件也算查过，否则反复开关会反复发请求。
         mark_auto_checked(self._config)
         self._start(manual=False)
 
     def _start(self, manual: bool) -> None:
         if self._worker is not None and self._worker.isRunning():
-            # 自动那次还没回来、用户又点了手动：不要叠第二个请求，
-            # 但手动的"一定要有回应"不能破 —— 记下来，回来时一并处理。
+            # 自动那次还没回来、用户又点了手动：不叠第二个请求，
+            # 但「手动一定要有回应」不能破，记下来等回来一并处理。
             if manual:
                 self._pending_manual = True
             return
         self._pending_manual = bool(manual)
         self._set_checking(True)
-        # 代理**每次现读**（与 Bangumi 客户端同一个键）：设置页改完不必重启，
-        # 下一次检查就走新的。留空则空串 → fetch_latest 不指定代理、走系统代理。
+        # 代理每次现读（与 Bangumi 同一键）：设置页改完不必重启，空串则走系统代理。
         w = _UpdateWorker(self._config.get("bangumi", "proxy", ""))
         w.done.connect(self._on_checked)
         # 引用留到 `finished` 才摘（不能挂在 `done` 上，见 utils/qt_thread.py）
@@ -237,12 +436,11 @@ class AppMenuBridge(QObject):
         w.start()
 
     def _retire_worker(self, w: _UpdateWorker) -> None:
-        """线程**真正结束**后摘引用；期间攒下的手动请求在这里补做。
+        """线程真正结束后摘引用；期间攒下的手动请求在这里补做。
 
-        **为什么要补做**：`done` 与 `finished` 都是排队投递的，两者之间
-        用户完全可能又点一下「检查更新」。那一拍 `_start` 会看到 worker
-        还在跑而只记下 `_pending_manual` —— 而 `_on_checked` 已经消费过
-        这个标志了。不在这里补做，这一次点击就丢了。
+        done 与 finished 都是排队投递，两者之间用户可能又点一次「检查更新」，
+        那时 _start 只记下 _pending_manual，而 _on_checked 已消费过该标志；
+        不在这里补做，这次点击就丢了。
         """
         if self._worker is not w:
             return                  # 已被后来者顶替：别动别人的引用
@@ -257,10 +455,8 @@ class AppMenuBridge(QObject):
         self._set_checking(False)
 
         # 小红点 / 版本号：两种路径都要更新（自动那次的全部意义就在这里）
-        #
-        # 两种"确定"的结果都顺手落盘，好让红点跨进程亮着（见 load_known_newer）。
-        # **"failed" / "no_release" 一律不动记账**：查失败不是"没有新版"，
-        # 把上次查到的结果抹掉，就成了"断网一次红点就没了"。
+        # 两种「确定」结果都落盘，让红点跨进程亮着；failed / no_release 不动记账，
+        # 否则断网一次红点就没了。
         if info.state == "newer":
             remember_latest(self._config, info.tag)
             if self._latest_tag != info.tag:
@@ -283,15 +479,43 @@ class AppMenuBridge(QObject):
 
         log.info("手动检查更新：%s", info)
         if info.state == "newer":
-            self.statusMessage.emit(
-                f"发现新版本 {info.tag}（当前 v{__version__}），已打开发布页")
-            QDesktopServices.openUrl(QUrl(info.url))
+            if self._can_self_update(info):
+                self._prepare_update_prompt(info)
+            else:
+                self.statusMessage.emit(
+                    f"发现新版本 {info.tag}（当前 v{__version__}），已打开发布页")
+                QDesktopServices.openUrl(QUrl(info.url))
         elif info.state == "latest":
             self.statusMessage.emit(f"已是最新版本（v{__version__}）")
         elif info.state == "no_release":
             self.statusMessage.emit("仓库还没有发布过版本，暂时无从比对")
         else:
-            self.statusMessage.emit(f"检查更新失败：{info.error or '未知原因'}")
+            msg = f"检查更新失败：{info.error or '未知原因'}"
+            self.statusMessage.emit(msg)
+            self.alertMessage.emit(msg)
+
+    def _prepare_update_prompt(self, info: UpdateInfo) -> None:
+        """记录待更新的发布信息并通知 QML 打开更新小窗。
+
+        同一版本且已在下载/就绪/失败时保留现有状态，用户关掉小窗再点
+        「检查更新」仍能看到进度或「立即安装」，不会被打回重下。
+        """
+        same = (
+            self._pending_info is not None
+            and self._pending_info.tag == info.tag
+            and self._pending_info.asset_url == info.asset_url
+        )
+        if not same:
+            old = self._installer_path
+            if old is not None:
+                try:
+                    old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._pending_info = info
+            self._installer_path = None
+            self._set_update_state("idle", progress=-1.0, error="")
+        self.updatePrompt.emit(info.tag)
 
     def _set_checking(self, value: bool) -> None:
         if self._checking != value:
@@ -300,10 +524,15 @@ class AppMenuBridge(QObject):
 
     # ---------- 收尾 ----------
     def waitWorker(self, ms: int = 3000) -> None:
-        """退出时等待进行中的检查线程（QmlApp.shutdown 调用）。"""
+        """退出时取消下载并等待更新相关线程（QmlApp.shutdown 调用）。"""
         if self._initial_timer is not None:
             self._initial_timer.stop()
         w = self._worker
         if w is not None and w.isRunning():
             log.info("等待检查更新线程结束…")
             w.wait(ms)
+        dw = self._download_worker
+        if dw is not None and dw.isRunning():
+            dw.cancel()
+            log.info("等待更新下载线程结束…")
+            dw.wait(ms)

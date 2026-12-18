@@ -1,34 +1,21 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// 应用主窗口（QML 版）。
-//
-// 结构：
-//   ApplicationWindow
-//    ├─ ColumnLayout（占满）
-//    │   ├─ StackLayout      五页内容（自适应高度）
-//    │   └─ StatusBar        底部状态栏（真正占布局，高 28px）
-//    └─ NavBar（overlay）    悬浮于内容之上，不占布局空间
-//
-// 两个容易混淆的"底部元素"：
-//   - StatusBar 是**真正的底栏**，进布局流，把内容区高度顶掉 28px
-//   - NavBar 是 **overlay**，浮在内容区底部，不挤压内容
-// 二者位置不冲突：导航距内容区底边 navBottomMargin(20)，
-// 内容区底边又在 StatusBar 之上。
-//
-// 导航栏定位方式：不用 anchors.bottom（那会进普通布局流），
-// 而是手动计算 x/y，从而真正做到"浮在内容之上且不挤压内容"。
+// library / scanner / player / appMenu / appVersion 等是 Python 注入的上下文属性，
+// 静态检查看不到它们，整文件关闭 unqualified 告警。
+// qmllint disable unqualified
+
+// 应用主窗口。
+// StatusBar 是真正底栏（进布局，顶掉 28px）；NavBar 是 overlay（浮在内容上，不挤压内容）。
+// 导航栏不用 anchors.bottom 而手动算 x/y，才不进入布局流。
 ApplicationWindow {
     id: window
 
-    // 初始尺寸由 Python 算好后注入（`windowStartup`，见 QmlApp.run 的说明）。
-    //
-    // 窗口一旦 `visible: true`就会立刻渲染首帧，而 Python 侧改尺寸是在 QML 加载**之后**才做的。
-    // 现在尺寸随主题一起在 load 之前注入，首帧就是最终尺寸。
-    //
-    // 兜底：注入缺失时（如组件被单独加载、或注入那段被误改）回退到
-    // 原先的一组安全值，`_fit_window_to_columns()` 仍会在加载后纠正。
+    // 初始尺寸与位置由 Python 在 QML 加载前注入（windowStartup），首帧即最终尺寸；
+    // 注入缺失时回退到安全值，_fit_window_to_columns() 加载后仍会纠正。
     readonly property var _startupSize:
         (typeof windowStartup !== "undefined" && windowStartup)
         ? windowStartup
@@ -36,37 +23,26 @@ ApplicationWindow {
 
     width: _startupSize.width
     height: _startupSize.height
-    // 位置也一起注入（Python 那边按屏幕可用区居中算好）。
-    // 为负 = "拿不到屏幕信息"，此时不设 x/y，交给窗口管理器自己摆。
+    // 位置同样注入；为负 = 拿不到屏幕信息，交给窗口管理器摆放。
     x: _startupSize.x >= 0 ? _startupSize.x : x
     y: _startupSize.y >= 0 ? _startupSize.y : y
     minimumWidth: 900
     minimumHeight: 560
-    // **不要改成 true**：窗口先保持隐藏，由 QmlApp.run 在设置好窗口图标、
-    // 复核完尺寸之后再 setVisible(true)。
+    // 不要改成 true：由 QmlApp.run 设好图标、复核尺寸后再 setVisible(true)。
     visible: false
     title: "Anime Marker"
 
-    // 窗口底色。
-    // 注意：ApplicationWindow 的 `color` 只影响 window 自身，其 contentItem
-    // 仍可能带默认浅色背景 —— 表现在**滚动条透明轨道区域**会透出浅灰。
-    // 因此再给 `background` 显式铺一层同色底（background 位于 contentItem 之下）。
+    // color 只影响 window 自身，contentItem 仍可能带浅底（透明滚动条轨道会透出），
+    // 故 background 再铺一层同色底。
     color: Theme.windowBg
     background: Rectangle { color: Theme.windowBg }
 
     // ---- 当前页索引（供外部桥接层读写）----
     property int currentPage: 0
 
-    // 详情页的「来源页」：从哪进来，退出时就退回哪
-    //
-    // 详情页在**内层** browseStack 的第 1 格，而海报墙 / 收藏页 / 动态页是外层
-    // pageStack 的平级页。所以"返回"要恢复**两处位置**：
-    //   内层 browseStack → 0（回到海报墙那一格）
-    //   外层 currentPage → 当初进来的那一页
-    // 早期只写了内层，于是无论从哪进详情，退出后都落到海报墙。
-    //
-    // 入口处统一写 `detailOriginPage = window.currentPage`（而不是写死 0/1/2），
-    // 这样以后新增入口也不用改返回逻辑。
+    // 详情页的「来源页」：退出时退回这里。详情在内层 browseStack 第 1 格，
+    // 而收藏/动态/订阅是外层 pageStack 的平级页，返回要恢复两处位置；
+    // 入口统一写 detailOriginPage = window.currentPage，新增入口不用改返回逻辑。
     property int detailOriginPage: 0
 
     ColumnLayout {
@@ -74,20 +50,10 @@ ApplicationWindow {
         spacing: 0
 
         // ============ 内容区 ============
-        // 海报墙与详情页共用一层子栈：详情不是独立的一级导航页，
-        // 从海报墙点进去、返回后仍回到海报墙（与旧版 MainWindow.browse_stack 一致）。
-        //
-        // 详情页在**内层** `browseStack` 里，而动态页 / 收藏页是外层 `pageStack` 的**平级页**。
-        // 从它们那里只写    browseStack.currentIndex = 1
-        // 是**完全没有反应**的 —— 外层还停在原来的页面，内层切到哪都看不见。
-        // 海报墙不受影响（外层本来就在 browseStack 上），所以这个 bug 只在
-        // "从动态页 / 收藏页进详情"时暴露。
-        // 正确写法是两句一起写：
-        //     browseStack.currentIndex = 1   // 内层：显示详情页
-        //     window.currentPage = 0         // 外层：切回 browseStack 所在的那一层
-        // 之所以赋给 `window.currentPage` 而不是 `pageStack.currentIndex`：
-        // 后者本身是 `currentIndex: window.currentPage` 的绑定，
-        // 直接赋值会**永久断开该绑定**。
+        // 海报墙与详情页共用一层子栈：详情不是独立一级导航页。
+        // 从动态/收藏/订阅进详情要同时改两处：browseStack.currentIndex = 1 与
+        // window.currentPage = 0（只改内层看不见）；赋值给 currentPage 而非
+        // pageStack.currentIndex，后者是绑定，直接赋值会永久断开。
         StackLayout {
             id: pageStack
             objectName: "pageStack"
@@ -104,7 +70,7 @@ ApplicationWindow {
                     id: wallPage
                     objectName: "posterWallPage"   // 诊断/探针用
                     onSubjectClicked: function (subjectId) {
-                        detailOriginPage = window.currentPage    // 记住来源页
+                        window.detailOriginPage = window.currentPage    // 记住来源页
                         detailPage.load(subjectId)
                         browseStack.currentIndex = 1
                     }
@@ -125,12 +91,11 @@ ApplicationWindow {
 
             InProgressPage {
                 id: inProgressPage
-                // 与相邻的 detailPage / timelinePage 一致：给个 objectName，
-                // 自动化脚本（截图/点按核对）才找得到这一页
+                // 与相邻页一致给 objectName，自动化脚本才找得到这一页
                 objectName: "inProgressPage"
                 // 在看页「详情」按钮 / 整行点击 → 复用海报墙的详情页
                 onSubjectClicked: function (subjectId) {
-                    detailOriginPage = window.currentPage    // 必须在切页**之前**记
+                    window.detailOriginPage = window.currentPage    // 必须在切页**之前**记
                     detailPage.load(subjectId)
                     browseStack.currentIndex = 1
                     // **必须同时把外层栈切到 browseStack**
@@ -145,9 +110,7 @@ ApplicationWindow {
                     if (typeof player !== "undefined" && player)
                         player.playEpisode(episodeId)
                 }
-                // 「下一集」被点到 → 记一笔日志（播不了的那次也记）。
-                // 必须经 Python 记：QML 的 console.log 进不了日志文件，
-                // 见 PlayerBridge.logNextEpisodeClick。
+                // 必须经 Python 记日志：QML 的 console.log 进不了日志文件。
                 onNextEpisodeClicked: function (subjectTitle, subjectId,
                                                 episodeId, hint) {
                     if (typeof player !== "undefined" && player)
@@ -164,7 +127,7 @@ ApplicationWindow {
                 onSubjectClicked: function (subjectId) {
                     if (subjectId <= 0)
                         return
-                    detailOriginPage = window.currentPage    // 必须在切页**之前**记
+                    window.detailOriginPage = window.currentPage    // 必须在切页**之前**记
                     detailPage.load(subjectId)
                     browseStack.currentIndex = 1
                     // **必须同时把外层栈切到 browseStack**
@@ -183,18 +146,12 @@ ApplicationWindow {
                 onStatusMessage: function (text) {
                     statusBar.setMessage(text, 5000)
                 }
-                // 订阅卡片上点「→ 动漫名」→ 进该条目的详情页。
-                //
-                // **完全复用 inProgressPage / timelinePage 那套跳转**：
-                // 记来源页 → load → 切 browseStack → 切外层栈。
-                // 两处都要写（`browseStack.currentIndex` 只管内层
-                // "海报墙 / 详情页"那一栈，外层 `currentPage` 决定显示
-                // 哪一大页；只改一个会停在订阅页不动 —— 见上面
-                // onSubjectClicked 的说明）。
+                // 订阅卡片点「→ 动漫名」进详情页：复用 inProgressPage / timelinePage 那套跳转
+                // （记来源页 → load → 切 browseStack → 切外层栈，只改一个会停在订阅页）。
                 onSubjectClicked: function (subjectId) {
                     if (subjectId <= 0)
                         return
-                    detailOriginPage = window.currentPage    // 必须在切页**之前**记
+                    window.detailOriginPage = window.currentPage    // 必须在切页**之前**记
                     detailPage.load(subjectId)
                     browseStack.currentIndex = 1
                     window.currentPage = 0
@@ -218,25 +175,18 @@ ApplicationWindow {
         }
     }
 
-    // 切页时的按需刷新
-    //
-    // 页面索引：0=海报墙/详情  1=收藏  2=动态  3=订阅  4=设置
-    //
-    // 所有跨上下文调用都做存在性判断：`library` / `rss` 等是 Python 注入的
-    // 上下文属性，单独加载本文件（组件预览、静态检查、诊断脚本）时并不存在，
-    // 直接调用会抛 TypeError 并中断整个 onCurrentPageChanged 的后续逻辑。
+    // 切页时按需刷新。
+    // 页面索引：0=海报墙/详情 1=收藏 2=动态 3=订阅 4=设置。
+    // 跨上下文调用都做存在性判断：上下文属性在单独加载本文件时不存在，
+    // 直接调用会抛 TypeError 并中断后续逻辑。
     onCurrentPageChanged: {
         // 设置页：重新读取配置（避免外部改动后显示旧值）
         if (currentPage === 4) {
             settingsPage.refresh()
             return
         }
-        // 动态页：时间线不是 Property（library.timeline() 是普通 Slot），
-        // 不会自动通知，因此每次进入都重取一次，保证刚看完的集能立刻出现。
-        //
-        // 注意：**必须调 timelinePage.reload()**，不能写
-        // `timelinePage.entries = ...` —— 后者会断开 entries 的绑定
-        // （详见 TimelinePage.qml 的注释）。
+        // 动态页：timeline 不是 Property 不会自动通知，每次进入重取；
+        // 必须调 timelinePage.reload()，直接赋值 entries 会断开绑定。
         if (currentPage === 2) {
             timelinePage.reload()
             return
@@ -247,27 +197,21 @@ ApplicationWindow {
                 rss.reload()
             return
         }
-        // 收藏页：切进来时刷新一下缓存状态（不自动联网，
-        // 拉取仍需用户点「刷新」按钮 —— 避免进页面就发请求）
+        // 收藏页：只刷新缓存状态，不自动联网（拉取仍需用户点「刷新」）。
         if (currentPage === 1) {
             if (typeof library !== "undefined" && library)
                 library.reloadInProgress()
         }
     }
 
-    // 详情页返回海报墙
-    //
-    // 性能：这里**不能**调 library.reload()。
-    // relaod 会把缓存标记为脏（_dirty=true）并 emit subjectsChanged，
-    // 触发 Repeater 销毁并重建**全部**卡片 —— 条目多时（上百个）
-    // 每题都要重新解码封面、重建 QQuickItem，表现为「返回海报墙卡顿 1~2 秒」。
-    // 详情页的操作（播放、标记看过）不会改变海报墙需要的字段
-    // （标题 / 封面 / 集数），因此直接切回即可，无需刷新。
+    // 详情页返回海报墙：不能调 library.reload()——它会把缓存标脏并触发
+    // Repeater 重建全部卡片（上百条时封面重新解码，卡顿 1~2 秒）；
+    // 详情页操作不改海报墙所需字段，直接切回即可。
     Connections {
         target: detailPage
         function onBackRequested() {
             browseStack.currentIndex = 0
-            window.currentPage = detailOriginPage   // 回到当初进来的那一页
+            window.currentPage = window.detailOriginPage   // 回到当初进来的那一页
         }
     }
 
@@ -292,93 +236,49 @@ ApplicationWindow {
             posterDialog.open(subjectId, subj ? subj.title : "")
         }
 
-        // 标签编辑的提示 → 底部浮条。
-        //
-        // 为什么走浮条而不是状态栏：状态栏在窗口最底部、字小色淡，用户
-        // 注意力在标签行上，看不到；浮条浮在内容上方且能变琥珀色
-        // （warn=true，如"该标签已存在"），一眼可见。
-        // `action` 非空（如 "settings"）时浮条可点击跳转（见 banner.show）。
+        // 标签编辑提示走顶部浮条而非状态栏（状态栏字小色淡看不到）；
+        // action 非空（如 "settings"）时可点击跳转（见 banner.show）。
         function onStatusMessage(text, warn, action) {
             banner.show(text, warn, action)
         }
     }
 
-    // 标签在别处变更（自动补拉完成 / 外部修改）→ 刷新详情页数据。
-    //
-    // **注意**：这里必须用 `reloadTagRows()`（只重取数据）而不是
-    // `resetTagState()`（重取 + 退出编辑态）。
-    // 因为 addUserTag / toggleApiTag 每次操作都会写库 → 后端 emit
-    // tagsChanged → 若这里调 resetTagState，编辑态会被**立刻踢出**
+    // 标签在别处变更 → 刷新详情页数据。必须用 reloadTagRows() 而非
+    // resetTagState()，否则每次写库触发 tagsChanged 都会把用户踢出编辑态。
     Connections {
         target: typeof library !== "undefined" && library ? library : null
         function onTagsChanged(subjectId) {
             if (detailPage.subjectId === subjectId)
                 detailPage.reloadTagRows()
         }
-        // 集数列表变了（扫描 / 下载完自动扫描写进了新集）→ 详情页重取一次。
-        //
-        // **为什么需要这个连接**：`library.episodes(sid)`
-        // 是普通 Slot、没有可追踪依赖，只有 `DetailPage.load()` 会主动调它。
-        // 所以扫描完成后，**已经打开的详情页一直显示旧集数**，必须退出去
-        // 再进来才算"刷新"。这里把 `episodesChanged` 接上，扫描一结束就
-        // 让当前详情页重取（`refreshEpisodes()` 只重取集数与统计，
-        // **不回滚滚动位置、不清编辑态**，见 DetailPage 里的说明）。
+        // 集数列表变了（扫描写入新集）→ 详情页重取。library.episodes(sid) 是
+        // 普通 Slot 无依赖追踪，不接这个信号已打开的详情页会一直显示旧集数；
+        // refreshEpisodes() 只重取集数与统计，不回滚滚动位置、不清编辑态。
         function onEpisodesChanged() {
             if (detailPage.subjectId > 0)
                 detailPage.refreshEpisodes()
         }
-        // 收藏状态被**别处**改了 → 详情页那排选择器要跟上。
-        //
-        // **为什么不能只靠 `collectTypeChanged` 那条**：那条信号只在详情页自己的
-        // 流程里发（`_CollectTypeWorker` / `setCollectType`）。而**自动完结**
-        // 走的是另一条链 —— `ProgressMonitor` 直接写库，然后
-        // `player.subjectCompleted` → `library.reload()`，而 `reload()`
-        // 发的是 `subjectsChanged`，**不发 `collectTypeChanged`**。
-        // 于是自动标完之后，选择器一直停在旧状态，非得退出去再进来才对。
-        //
-        // `reload()` 也发 `subjectsChanged`，所以挂在这里能覆盖两条来源；
-        // 值没变时 `refreshCollectType()` 内部直接返回，开销只是一次
-        // `library.subject()` 查缓存字典。
+        // 收藏状态被别处改了 → 详情页选择器跟上。自动完结走 ProgressMonitor 写库 →
+        // library.reload() 只发 subjectsChanged、不发 collectTypeChanged，故挂这里。
+        // 值没变时 refreshCollectType() 直接返回，开销仅一次查缓存。
         function onSubjectsChanged() {
             if (detailPage.subjectId > 0)
                 detailPage.refreshCollectType()
         }
-        // 收藏状态可能变了（用户点了那排状态按钮，或进入详情页时补齐）→
-        // 解锁 `collectBusy`、清掉乐观更新的待确认值，**值确实变了才 reload**。
-        //
-        // **为什么不能无条件 reload**（原先就是）：`load()` 会
-        // `epFlick.contentY = 0` 把集数列表滚回顶部。而这个信号并不保证
-        // 值有变化 —— 后端在"点的是当前状态 / 写失败 / 回查确认一致"时
-        // 也会发（它必须发，否则按钮永远解不开锁，见 setCollectType）。
-        // 无条件 reload 就会在这些"其实什么都没变"的时刻把用户的滚动位置
-        // 冲掉。
-        //
-        // 比较的是**旧字典里的值 vs 库里现在的值**：`detailPage.subject`
-        // 是 load() 时取的一份快照，所以它就是"界面正在显示的那个值"。
-        // 先清 collectPending 再比，才能让"点完写入成功"这一步得出
-        // "值已一致、无需 reload"（待确认值和真实值相同）—— 这一帧的
-        // 选中态本来就是对的，不必再重建。
-        //
-        // 真要 reload 时也只能整条重取（不能像 tag 那样只重取一小块）：
-        // collectType 是 subject 字典里的字段，而 subject 只在 load() 里赋值，
-        // 没有单独的 Property 通知。
-        // load() 里还会再调一次 requestCollectType —— 后端有"每次运行
-        // 每条目只查一次"的闸门兜底（见那里注释），所以这个 reload 不会
-        // 变成"reload → 回查 → collectTypeChanged → reload"的循环。
+        // 收藏状态可能变了 → 解锁 collectBusy、清乐观值，值确实变了才 reload。
+        // 不能无条件 reload：load() 会把集数列表滚回顶部，而后端在「点的就是当前状态 /
+        // 写失败 / 回查一致」时也会发这个信号，会把用户滚动位置冲掉。
+        // 比较 detailPage.subject 快照与库中现值；先清 collectPending 再比，
+        // 才能让写入成功这一步得出「已一致、无需 reload」。
         function onCollectTypeChanged(subjectId) {
-            // 0 = 批量变化（整批收藏同步，见 LibraryBridge 的信号声明）。
-            // 这时不知道是哪一条变了，**当前打开着详情页就刷新它** ——
-            // 否则用户正看着的那一部会停在同步前的状态，非得退出去再进来。
-            // 单条变化（subjectId > 0）仍然只处理匹配的那一条，避免
-            // 无关条目的写入把详情页也白刷一遍。
+            // subjectId=0 是批量变化（整批收藏同步），刷新当前打开的详情页；
+            // 单条变化只处理匹配的那条。
             if (detailPage.subjectId <= 0)
                 return
             if (subjectId !== 0 && detailPage.subjectId !== subjectId)
                 return
-            // 走与 `onSubjectsChanged` 同一条轻量路径（只换 collectType 字段，
-            // 不重取整条、不滚回顶部）。早期这里调的是 `load(subjectId)` ——
-            // 那会把用户的滚动位置冲掉、并重发一次 `requestCollectType`，
-            // 而实际要改的只是一个状态值。
+            // 走轻量路径（只换 collectType 字段，不滚回顶部）；
+            // 早期调 load() 会冲掉滚动位置并重发 requestCollectType。
             detailPage.refreshCollectType()
         }
         function onStatusMessage(text) {
@@ -398,21 +298,14 @@ ApplicationWindow {
     }
 
     // ============ 添加动漫对话框 ============
-    //
-    // 流程：小窗选目录 → 转发给 scanner.addFolder(path, match)
-    //      → 后端单目录扫描入库
-    //      → scanner.subjectAdded(id) → 关窗 + 进详情页（并刷新海报墙）
-    //      → scanner.failed(msg)      → 窗内红字
+    // 流程：选目录 → scanner.addFolder(path, match) → 后端单目录扫描 →
+    // subjectAdded 关窗进详情 / failed 窗内红字。
     AddAnimeDialog {
         id: addAnimeDialog
 
-        // 用户点了「添加」：把请求交给后端。
-        //
         // 后端返回结构化结果（见 ScannerBridge.addFolder）：
-        //   ok=true                        → 已在扫描，等 subjectAdded
-        //   exists=true                    → 该番**已存在**：关窗 + 主题色提示
-        //                                    （可点击跳转到该条目）
-        //   message=<str>                  → 其它失败，窗内红字
+        //   ok=true → 已在扫描，等 subjectAdded；exists=true → 已存在；
+        //   message → 其它失败，窗内红字。
         onSubmitted: function (folder, match) {
             if (typeof scanner === "undefined" || !scanner) {
                 addAnimeDialog.onResult(false, "扫描服务不可用")
@@ -422,8 +315,7 @@ ApplicationWindow {
             if (r && r.ok === true)
                 return
             if (r && r.exists === true) {
-                // 「已存在」不是错误：用**主题色**提示条（warn=false），
-                // 并带上 action="subject" + 条目 id，点一下直达该动漫。
+                // 「已存在」不是错误：主题色提示条 + action="subject" 可直达该动漫。
                 addAnimeDialog.close()
                 banner.show("「" + (r.name || "该动漫") + "」已在库中 · 点击查看",
                             false, "subject", r.subjectId || 0)
@@ -434,11 +326,8 @@ ApplicationWindow {
         }
     }
 
-    // 「添加动漫」完成 → 关窗并直接进该条目的详情页
-    //
-    // 说明为什么用 `browseStack.currentIndex = 1` + `currentPage = 0`：
-    // 与从海报墙点卡片进详情是**同一条路径**（详情页在内层子栈里，
-    // 外层必须切回 browseStack 所在那一页，见文件头「两层栈」的说明）。
+    // 「添加动漫」完成 → 关窗并进详情页。与海报墙点卡片同一条路径
+    // （内层 browseStack = 1 + 外层 currentPage = 0，见文件头两层栈说明）。
     Connections {
         target: typeof scanner !== "undefined" && scanner ? scanner : null
         function onSubjectAdded(subjectId) {
@@ -447,7 +336,7 @@ ApplicationWindow {
             addAnimeDialog.close()
             if (subjectId > 0) {
                 library.reload()          // 先刷新列表，详情页取到的数据才一致
-                detailOriginPage = 0      // 从海报墙进来的语义
+                window.detailOriginPage = 0      // 从海报墙进来的语义
                 detailPage.load(subjectId)
                 browseStack.currentIndex = 1
                 window.currentPage = 0
@@ -460,28 +349,18 @@ ApplicationWindow {
             if (addAnimeDialog.visible)
                 addAnimeDialog.onResult(false, msg || "添加失败")
         }
-        // 某条目**因网络原因**没匹配上 → 黄色提示说明原因。
-        //
-        // warn=true 用琥珀色：这不是"错误"（条目已入库、只是标签页为
-        // 待确认），而是"需要知道但不致命"的提醒 —— 与「该标签已存在」
-        // 同一档语义。
-        //
-        // `name` 参数仍保留在信号里（日志与将来可能的展开视图要用）。
+        // 某条目因网络原因没匹配上 → 琥珀色提示（条目已入库为待确认，非致命错误）。
+        // name 参数保留在信号里（日志与将来可能的展开视图要用）。
         function onMatchFailed(name, reason) {
-            // 去掉 reason 末尾可能带的" —— 已走代理 xx"之类补充（基类提示
-            // 现在只保留到"是什么错"为止，这里不再额外拼接长尾）。
             banner.show("联网匹配失败：" + reason
                         + " —— 条目已加入待确认", true)
         }
     }
 
     // ============ 后台集标题补全的故障提示 ============
-    //
-    // 补全在后台按 2/5/10/20/30 分钟退避自动重试，原先失败时**只有日志**：
-    // 用户既不知道 Bangumi 连不上 / 服务端故障，也看不到软件还在重试。
-    // 后端已保证每次「连续故障」只发一次（见 EpisodeRefillBridge.networkFailed），
-    // 这里不需要再去重。琥珀色：不是用户点出来的错误，但必须让人知道
-    // 原因，否则只会觉得"集标题莫名其妙一直没补上"。
+    // 补全退避重试期间原先只有日志，用户不知道 Bangumi 连不上、也不知道在重试。
+    // 后端保证每次「连续故障」只发一次（见 EpisodeRefillBridge.networkFailed），
+    // 这里不必去重；琥珀色提醒。
     Connections {
         target: typeof refill !== "undefined" && refill ? refill : null
         function onNetworkFailed(text) {
@@ -490,11 +369,8 @@ ApplicationWindow {
     }
 
     // ============ 删除确认对话框 ============
-    //
-    // 「删除」是不可逆操作，必须先确认。确认后：
-    //   ① 调 library.deleteSubject(id)（只删库记录，磁盘文件不动）
-    //   ② 退出详情页回到海报墙（该卡片已消失，留在详情页会很怪）
-    //   ③ 用提示条说明"磁盘文件未删除"，消除用户顾虑
+    // 不可逆操作须二次确认。确认后只删库记录（磁盘文件不动），
+    // 退出详情页回海报墙，并用提示条说明「磁盘文件未删除」。
     ConfirmDialog {
         id: deleteDialog
         objectName: "deleteDialog"
@@ -515,7 +391,7 @@ ApplicationWindow {
             // 退出详情页：先切回海报墙那一格，再回到当初进来的外层页
             detailPage.load(0)
             browseStack.currentIndex = 0
-            window.currentPage = detailOriginPage
+            window.currentPage = window.detailOriginPage
             // 删除成功用**主题色**提示（不是红色 —— 红色留给"失败"）
             banner.show(r.message || "已删除", false)
         }
@@ -541,23 +417,15 @@ ApplicationWindow {
     PosterDialog {
         id: posterDialog
 
-        // 更换/恢复成功后：详情页重取（新海报立即生效）。海报墙不用在这里
-        // reload —— LibraryBridge._notify_cover_changed 已发 subjectsChanged，
-        // QML 会自动重取 subjects。
+        // 更换/恢复成功后详情页重取；海报墙靠 subjectsChanged 自动刷新，不用 reload。
         onApplied: function (subjectId, message) {
             if (detailPage.subjectId === subjectId)
                 detailPage.load(subjectId)
             statusBar.setMessage(message, 5000)
         }
 
-        // 关窗时补一次刷新。
-        //
-        // 为什么需要：小窗是**独立顶层窗口**，编辑期间用户可能把它拖到一边
-        // 继续看主窗口 —— 此时 detailPage 的封面已经过期（仍是旧图），
-        // 而 onApplied 只在操作成功那一瞬间刷新过。关窗补刷一次，保证
-        // 「关掉小窗后看到的一定是当前海报」。
-        // 用 subjectId 而不是 detailPage.subjectId 判定：小窗可能在用户
-        // 切到别的条目之后才关闭，此时不该动详情页。
+        // 关窗补一次刷新：小窗是独立顶层窗口，编辑期间用户可能拖到一边继续看，
+        // detailPage 封面已过期；用 subjectId 判定，避免切到别的条目后误刷。
         onVisibleChanged: {
             if (!visible && detailPage.subjectId === subjectId && subjectId > 0)
                 detailPage.load(subjectId)
@@ -565,10 +433,8 @@ ApplicationWindow {
     }
 
     // ============ 状态栏「更多」菜单 ============
-    //
-    // **必须铺满整窗**：面板自己贴右下角往上弹，而"点面板以外就关闭"
-    // 需要一个覆盖全窗的 MouseArea —— 两者必须在同一个组件里（否则
-    // 遮罩会盖住面板）。所以这里 `anchors.fill: parent`，见 MoreMenu.qml。
+    // 必须铺满整窗：面板贴右下角往上弹，「点面板以外关闭」需要覆盖全窗的
+    // MouseArea，两者须在同一组件里（见 MoreMenu.qml）。
     MoreMenu {
         id: moreMenu
         objectName: "moreMenu"
@@ -601,15 +467,26 @@ ApplicationWindow {
         version: appVersion
     }
 
-    // 检查更新的结果 → 状态栏。
-    //
-    // **只有"手动"那次会来消息**（自动那次静默，见 AppMenuBridge）——
-    // 所以这里不需要再判断来源，收到就播。
+    // 应用内更新小窗（下载 / 校验 / 静默安装，状态由 appMenu 驱动）
+    UpdateDialog {
+        id: updateDialog
+        objectName: "updateDialog"
+    }
+
+    // 检查更新的结果 → 状态栏 / 更新小窗。只有手动那次会来消息（自动静默）。
     Connections {
         target: typeof appMenu !== "undefined" && appMenu ? appMenu : null
 
         function onStatusMessage(text) {
             statusBar.setMessage(text, 6000)
+        }
+
+        function onAlertMessage(text) {
+            banner.show(text, true)
+        }
+
+        function onUpdatePrompt(tag) {
+            updateDialog.open(tag)
         }
     }
 
@@ -629,24 +506,14 @@ ApplicationWindow {
             // 自动标记成功后刷新详情页集数列表（打勾状态）
             if (detailPage.subjectId > 0)
                 detailPage.load(detailPage.subjectId)
-            // 动态页的数据源不是 Property，这里显式重取一次
-            // （本次新增了一条观看记录）。注意用 reload() 而不是赋值 entries。
+            // 动态页数据源不是 Property，显式 reload()（不要赋值 entries）。
             timelinePage.reload()
         }
 
         function onProgressChanged(episodeId, progress) {
-            // 播放中：把**动漫名 + 集号 + 集名 + 进度**显示在状态栏。
-            //
-            // 三个字段都来自 PlayerBridge（它们在 playEpisode 时就算好
-            // 缓存了 —— 这里每 3 秒被调一次，不能现查库）：
-            //   playingSubjectName  动漫名（subjects.name_cn 优先）
-            //   playingEpisodeLabel 集号（"第 3 集" / "SP01"）
-            //   playingTitle        集名（episodes.title）
-            //
-            // 用 `·` 分隔而不是空格：集名里常有空格，分隔符要能一眼分辨
-            // 出"哪一段是集号、哪一段是标题"。缺失的段自动跳过（拼装后
-            // 再 trim），所以未匹配条目（没有集名）也不会显示成
-            // "· ·" 这种空壳。
+            // 播放中：状态栏显示 动漫名 · 集号 · 集名 + 进度。三个字段由 PlayerBridge
+            // 在 playEpisode 时缓存（每 3 秒调一次，不能现查库）；用「·」分隔以区分
+            // 集名里的空格，缺失段自动跳过。
             if (progress <= 0)
                 return
             var parts = []
@@ -667,53 +534,35 @@ ApplicationWindow {
         }
     }
 
-    // 鼠标后侧键（XButton1）= "返回上一层"，两处语义：
-    //   详情页       → 回到进来的那一页（同 onBackRequested）
-    //   海报墙 · 搜索中 → 退出搜索，回到整墙（同浏览器的"返回"退出搜索页）
-    //
-    // **`z: -1` 是必须的，别删**：
-    // 这是个铺满整窗的 MouseArea，而**铺满全窗口的 MouseArea 会把整个窗口的
-    // 指针都压成箭头** —— 它自己没写 `cursorShape`，默认 `Qt.ArrowCursor` 就成
-    // 了"最上层那个设了光标的控件"，于是**下层所有控件**的 cursorShape 全部失效：
-    // 文本框不显示 I 字形、按钮不显示手形，全应用一律箭头。
-    // 关键：**`enabled: false` 挡不住这件事** —— 光标形状不受 enabled 约束，
-    // 之前它靠 `enabled: onDetail || onWallSearch` 在设置页关掉，照样压着。
-    //
-    // 垫到最下层（z: -1）即可：页面里的控件先收事件，没人要的按键才落到这里 ——
-    // 后侧键全应用只有这一处在收（唯一的例外是 `AppTextField` 只读态的
-    // `Qt.AllButtons` 层，只覆盖只读输入框那一小块），所以语义没有变化。
-    // 试过改用 `Item + TapHandler` 代替（它不设光标），但那样**左键/右键都透不
-    // 下去了**，不能用。
+    // 鼠标后侧键（XButton1）= 返回上一层：详情页回来源页；海报墙搜索中退出搜索。
+    // z: -1 必须保留：铺满全窗的 MouseArea 会成为「最上层设了光标的控件」，
+    // 让下层所有控件的 cursorShape 失效（enabled: false 也挡不住）；
+    // 垫到最下层后页面控件先收事件，没人要的按键才落到这里。
+    // Item + TapHandler 不设光标，但会挡住左右键，不能用。
     MouseArea {
         anchors.fill: parent
         z: -1
         acceptedButtons: Qt.BackButton
 
         readonly property bool onDetail: window.currentPage === 0
-                                         && browseStack.currentIndex === 1
+                                        && browseStack.currentIndex === 1
         readonly property bool onWallSearch: window.currentPage === 0
                                              && browseStack.currentIndex === 0
                                              && wallPage.searchActive
 
-        // 只在"确实能返回"时拦截，否则会吃掉正常点击 / 抢别的按键语义。
-        //
-        // 两个条件都必须带 `window.currentPage === 0`：browseStack 只在外层第 0 页
-        // 可见，从详情页用底部导航切到别的页时 currentIndex 仍停在 1，
-        // 只判 currentIndex 会在"设置页按后侧键"这类场景里误触发。
+        // 只在确实能返回时拦截，否则会吃掉正常点击。两个条件都要带
+        // currentPage === 0：browseStack 只在外层第 0 页可见，切到别的页后
+        // currentIndex 仍停在 1，只判 currentIndex 会在设置页误触发。
         enabled: onDetail || onWallSearch
 
         onClicked: {
             if (onDetail) {
                 // 不调 library.reload()，避免重建全部卡片
                 browseStack.currentIndex = 0
-                window.currentPage = detailOriginPage   // 同 onBackRequested
+                window.currentPage = window.detailOriginPage   // 同 onBackRequested
             } else if (wallPage.filterOpen || wallPage.sortOpen) {
-                // 筛选 / 排序面板开着 → 先收面板。**不能顺手把搜索词也清了**：
-                // 用户只是开了下面板，关键词还得留着。
-                //
-                // **两个面板都要判**（排序面板是后来加的）：只判 filterOpen
-                // 的话，排序面板开着时后侧键会走到下面的 clearSearch() ——
-                // 面板没关、搜索词却被清了，行为完全对不上。
+                // 筛选 / 排序面板开着 → 先收面板（两个都要判，否则排序面板开着时
+                // 后侧键会走 clearSearch，面板没关但搜索词被清）；不能顺手清搜索词。
                 wallPage.closeFilterPanel()
             } else {
                 wallPage.clearSearch()
@@ -726,11 +575,9 @@ ApplicationWindow {
         id: nav
         objectName: "navBar"
 
-        // 关键：不用 anchors，手动定位 → 不占据布局空间。
-        // NavBar 自身含 _shadowPad 阴影留白，定位时要把这部分补偿回来，
-        // 使「胶囊实体」距**内容区底边**（= 状态栏顶边）正好 navBottomMargin。
-        // 注意：不能再用 window.height 作为基准 —— 底部多了 28px 状态栏，
-        // 直接用窗口高会把胶囊压在状态栏上。
+        // 不用 anchors，手动定位才不占布局空间。NavBar 自身含 _shadowPad 阴影留白，
+        // 定位要补偿回来，使胶囊距内容区底边（= 状态栏顶边）正好 navBottomMargin；
+        // 基准用 pageStack.height 而非 window.height（底部有 28px 状态栏）。
         readonly property int _pad: 12
         x: Math.round((window.width - width) / 2)
         y: Math.round(pageStack.height - height - Theme.navBottomMargin + _pad)
@@ -740,10 +587,8 @@ ApplicationWindow {
             window.currentPage = index
         }
 
-        // 入场淡入：用 NumberAnimation 主动播放，而不是
-        // `opacity: 0` + `Component.onCompleted: opacity = 1` ——
-        // 后者在窗口尚未显示时完成，且赋值会破坏绑定，停在 0 导致整条导航不可见。
-        opacity: 1
+        // 入场淡入用 NumberAnimation 主动播放；不要 opacity: 0 + onCompleted 赋值，
+        // 窗口未显示时即完成且赋值破坏绑定，会停在 0 导致导航不可见。
         NumberAnimation on opacity {
             from: 0
             to: 1
@@ -753,26 +598,13 @@ ApplicationWindow {
         }
     }
 
-    // 窗口尺寸变化时，导航栏自动重新居中（x/y 绑定已保证，此处仅确保层级）
+    // 确保导航栏层级在最上（x/y 绑定已保证居中）
     onWidthChanged: nav.z = 100
     Component.onCompleted: nav.z = 100
 
-    // ============ 扫描 → 状态栏 ============
-    // ============ 扫描 → 状态栏（**只管进度与过程日志**）============
-    //
-    // **分工约定**：
-    //   状态栏  —— 进度 + 过程性日志（"共发现 N 个条目"、"✓ 已匹配…"）
-    //   顶部提示条 —— 所有**结论性**消息（扫描完成 / 联网失败 / 已删除…），
-    //                 并带颜色分级（主题色=正常、琥珀=需注意）
-    //
-    // **为什么这么分**：原先这里和下面那个 banner 的 Connections
-    // 是**各接一遍同一个 scanner**，于是同一次事件被两个通道各报一次 ——
-    // 用户看到"两条都在说超时"（其实一条来自状态栏、一条来自顶部提示条），
-    // 而且措辞还不一样（状态栏写"匹配 N 个"、提示条写"已匹配/未匹配"）。
-    // 结论只报一次，才不会自相矛盾。
-    //
-    // 状态栏适合承载"持续变化的过程量"（进度条 + 滚动日志），
-    // 但它是 28px 的细条、容易被忽略，不适合放需要用户看到的结论。
+    // ============ 扫描 → 状态栏（只管进度与过程日志）============
+    // 分工：状态栏承载持续变化的过程量（进度 + 日志）；顶部提示条只放结论性消息
+    // （扫描完成 / 联网失败等）并带颜色分级。同一事件只报一次，避免措辞矛盾。
     Connections {
         target: typeof scanner !== "undefined" && scanner ? scanner : null
 
@@ -780,19 +612,15 @@ ApplicationWindow {
             statusBar.setProgress(current, total)
         }
 
-        // 过程日志照旧进状态栏（**结论性日志已在下方的 banner 通道拦截**，
-        // 见那里 onLogMessage 的说明，同一条不会两边都弹）
+        // 过程日志进状态栏；结论性日志由下方 banner 通道拦截，同一条不会两边都弹。
         function onLogMessage(msg) {
             statusBar.setMessage(msg)
         }
 
         function onFinished(matched, pending) {
-            // **不再在这里报"扫描完成：匹配 N 个…"** —— 结论统一由顶部
-            // 提示条播报（见下方 banner 的 onFinished）。这里只收掉进度条。
+            // 结论统一由 banner 的 onFinished 播报，这里只收进度条。
+            // 详情页正开着时重取（单条目重扫会改写集数序号/标题/匹配状态）。
             statusBar.stopProgress()
-            // 详情页正开着时重取：单条目重扫（详情页「+」按钮）会改写集数
-            // 序号/标题/匹配状态，不刷新的话用户看到的还是旧列表
-            // （与 player.onWatched 的处理同理）。
             if (detailPage.subjectId > 0
                     && window.currentPage === 0
                     && browseStack.currentIndex === 1)
@@ -827,34 +655,26 @@ ApplicationWindow {
     }
 
     // ---- 对外接口（供 Python 桥接层调用）----
+    /// 切换到底部导航的第 index 页（0~4）。
     function gotoPage(index) {
         window.currentPage = index
     }
 
-    /**
-     * 应用主题（界面加载完成后由 Python 侧调用，做一次复核）。
-     *
-     * 参数：
-     *   isDark       —— true 深色 / false 白色简约
-     *   accentColor  —— 主题色 "#RRGGBB"
-     *
-     * 说明：Theme 是 QML 单例，Python 无法直接拿到实例，故从这里转发。
-     * **首帧的主题不靠这里** —— 那时已经画出去了；启动主题由 Python 在加载
-     * QML 之前注入 `themeStartup`，Theme 单例创建时就已初始化（见 Theme.qml
-     * 的 applyStartupTheme 与 QmlApp.run 里的说明）。
-     */
+    /// 应用主题（界面加载完成后由 Python 调用做一次复核）。
+    /// Theme 是 QML 单例，Python 拿不到实例故从这里转发；首帧主题由 Python
+    /// 加载前注入 themeStartup（见 Theme.qml / QmlApp.run）。
+    /// isDark: true 深色 / false 白色简约；accentColor: "#RRGGBB"；
+    /// posterWidth: 0 或未传 = 不动。
     function applyTheme(isDark, accentColor, posterWidth) {
         Theme.dark = isDark
         if (accentColor && accentColor.length > 0)
             Theme.applyAccent(accentColor)
-        // 海报宽度：设置页点「保存」后由 Python 转进来（0/未传 = 不动）。
-        // 赋值后海报墙的 Flow 会自动重排（PosterCard.posterWidth 绑的是
-        // Theme.posterWidth），不需要重建任何模型。
+        // 海报宽度（0/未传 = 不动）；赋值后海报墙 Flow 自动重排，不需重建模型。
         if (posterWidth && posterWidth > 0)
             Theme.posterWidth = posterWidth
     }
 
-    /** 读取当前主题状态（供桥接层回写配置时参考）。 */
+    /// 读取当前主题状态（供桥接层回写配置）。
     function currentTheme() {
         return { "dark": Theme.dark, "accent": String(Theme.accentSource) }
     }
@@ -894,7 +714,7 @@ ApplicationWindow {
 
     /** 诊断用：打开指定条目的详情页（截图核对用）。 */
     function debugOpenDetail(subjectId) {
-        detailOriginPage = window.currentPage
+        window.detailOriginPage = window.currentPage
         detailPage.load(subjectId)
         browseStack.currentIndex = 1
         window.currentPage = 0
@@ -913,9 +733,9 @@ ApplicationWindow {
         function findRows(item, depth) {
             if (depth > 8 || !item || !item.children)
                 return
-            for (var i = 0; i < item.children.length; i++) {
-                var c = item.children[i]
-                var tn = c.toString()
+            for (let i = 0; i < item.children.length; i++) {
+                const c = item.children[i]
+                const tn = c.toString()
                 if (tn.indexOf("FormRow") >= 0) {
                     rows.push({
                         "label": c.label,
@@ -933,9 +753,9 @@ ApplicationWindow {
         function findColumns(item, depth) {
             if (depth > 6 || !item || !item.children)
                 return
-            for (var i = 0; i < item.children.length; i++) {
-                var c = item.children[i]
-                var tn = c.toString()
+            for (let i = 0; i < item.children.length; i++) {
+                const c = item.children[i]
+                const tn = c.toString()
                 if (tn.indexOf("ColumnLayout") === 0 || tn.indexOf("QQuickFlickable") === 0) {
                     widths.push({
                         "type": tn.indexOf("Flickable") === 0 ? "Flickable" : "ColumnLayout",
@@ -963,11 +783,11 @@ ApplicationWindow {
         function findFlow(item) {
             if (!item || !item.children)
                 return null
-            for (var i = 0; i < item.children.length; i++) {
-                var c = item.children[i]
+            for (let i = 0; i < item.children.length; i++) {
+                const c = item.children[i]
                 if (c.toString().indexOf("QQuickFlow") === 0)
                     return c
-                var r = findFlow(c)
+                const r = findFlow(c)
                 if (r)
                     return r
             }
@@ -977,8 +797,8 @@ ApplicationWindow {
         if (!flow)
             return { "error": "Flow not found" }
         var cards = []
-        for (var j = 0; j < flow.children.length; j++) {
-            var cd = flow.children[j]
+        for (let j = 0; j < flow.children.length; j++) {
+            const cd = flow.children[j]
             if (cd.width === undefined)
                 continue
             cards.push({ "x": Math.round(cd.x), "y": Math.round(cd.y),
@@ -1010,17 +830,17 @@ ApplicationWindow {
     }
 
     // ---- 主题改动持久化 ----
-    // 注意：必须由「用户操作」触发写入，不能用 Theme.onDarkChanged，
+    // 必须由用户操作触发写入，不能用 Theme.onDarkChanged，
     // 否则启动时 applyTheme() 赋值会立刻把配置覆盖一遍。
     Connections {
         target: settingsPage
 
         function onAccentPicked(value) {
-            persistTheme()
+            window.persistTheme()
         }
 
         function onThemeModePicked(isDark) {
-            persistTheme()
+            window.persistTheme()
         }
     }
 
@@ -1039,18 +859,10 @@ ApplicationWindow {
         }
     }
 
-    // ============ 顶部提示条（**可叠加多层**）============
-    //
-    // 为什么要做成"列表"而不是单个浮层：
-    // 「添加动漫」网络失败时会**连发两条**消息 ——
-    //   ① 琥珀："联网匹配失败：连接超时…… —— 条目已加入待确认"（说明原因）
-    //   ② 主题色："扫描完成：未匹配"（说明结果）
-    // 单浮层实现下后一条会把前一条**覆盖**掉，用户根本看不到那句原因
-    // 现在按顺序**从上往下堆叠**：原因在上、结果在下，两条同时可见。
-    //
-    // **注意与状态栏的分工**：顶部提示条只放**结论**；
-    // 过程日志（"共发现 N 个条目"、"✓ 已匹配…"）归状态栏，不要在这里
-    // 再弹一遍 —— 否则同一次事件会出现两条措辞不同的提示。
+    // ============ 顶部提示条（可叠加多层）============
+    // 用列表而非单浮层：「添加动漫」网络失败会连发两条（琥珀原因 + 主题色结果），
+    // 单浮层会覆盖前一条；现在从上往下堆叠。
+    // 只放结论；过程日志归状态栏，避免同一次事件出现两条措辞不同的提示。
     Item {
         id: banner
         objectName: "banner"             // 诊断/探针用（读 messages 验文案）
@@ -1064,24 +876,15 @@ ApplicationWindow {
         readonly property int _topMargin: 14
         // 最多同时显示几条（超出时挤掉最旧的，避免刷屏盖满上半屏）
         readonly property int _maxItems: 3
-        // 各条的停留时长：**统一 5 秒**。
-        //
-        // 早先琥珀警告给了 8 秒（理由是"要用户去看"），但实际用起来：
-        // 网络失败时黄条与"扫描完成"同时出现，黄条赖着不走会挡住后面的
-        // 提示，还让整屏一直有东西在闪。既然结论已经足够简短，
-        // 两种语气统一即可（3 秒 → 5 秒，留足阅读时间）。
+        // 各条停留时长统一 5 秒：琥珀警告原先 8 秒，会挡住后续提示。
         readonly property int _infoLife: 5000
         readonly property int _warnLife: 5000
 
-        // 整体宽度：取**最长那条的估算宽**（Text 未创建时用字数粗估，
-        // 避免依赖 Repeater 的 delegate 是否已实例化）。
-        //
-        // 每字宽度按 fontMd 的中文全角估：Theme.fontMd ≈ 14px，
-        // 中文字形接近字号宽度，故 `字数 × 字号 + 内边距` 足够贴近实际；
-        // 略微偏大一点点也无妨（提示条宽一点比文字被截断好）。
+        // 整体宽度取最长那条的估算宽（Text 未创建时用字数粗估，不依赖 delegate
+        // 是否已实例化）；按 fontMd 中文全角估，略宽无妨。
         readonly property int _width: {
             var maxLen = 1
-            for (var i = 0; i < messages.length; i++)
+            for (let i = 0; i < messages.length; i++)
                 maxLen = Math.max(maxLen, messages[i].text.length)
             return Math.min(window.width - 48,
                             maxLen * Theme.fontMd + Theme.spacingXl * 2)
@@ -1094,11 +897,8 @@ ApplicationWindow {
         y: _topMargin
         z: 200
 
-        /// 显示一条提示（**追加**到底部，不覆盖已有的）。
-        ///
-        /// `warn` 为 true 时用琥珀色（需注意但不致命）；
-        /// `action` 传 "settings" → 点击跳设置页；
-        /// 传 "subject" → 点击跳 `subjectId` 对应条目详情页。
+        /// 追加一条提示到底部（不覆盖已有的）。
+        /// warn: true 用琥珀色；action: "settings" 跳设置页 / "subject" 跳 subjectId 详情页。
         function show(text, warn, action, subjectId) {
             var list = banner.messages.slice()   // var 属性要整体赋值才会通知
             list.push({
@@ -1107,11 +907,10 @@ ApplicationWindow {
                 "action": (action === "settings" || action === "subject")
                           ? action : "",
                 "subjectId": (action === "subject") ? (subjectId || 0) : 0,
-                // 剩余存活时间（毫秒）。**警告类留更久**：它是要用户去
-                // 处理的（如"检查代理设置"），一闪而过等于没说。
+                // 剩余存活时间（毫秒）
                 "life": (warn === true) ? banner._warnLife : banner._infoLife
             })
-            // 超过上限时丢掉**最旧**的（用户已经在看最新的了）
+            // 超过上限时丢掉最旧的
             while (list.length > banner._maxItems)
                 list.shift()
             banner.messages = list
@@ -1140,9 +939,8 @@ ApplicationWindow {
                 // 不止切页，还要滚动到那个开关并高亮
                 settingsPage.revealField("epAlignOrderBox")
             } else if (msg.action === "subject" && msg.subjectId > 0) {
-                // 跳到该条目的详情页（与从海报墙点卡片同一条路径：
-                // 内层子栈切到详情 + 外层切回 browseStack 所在页）
-                detailOriginPage = 0
+                // 与海报墙点卡片同一条路径：内层切详情 + 外层切回 browseStack
+                window.detailOriginPage = 0
                 detailPage.load(msg.subjectId)
                 browseStack.currentIndex = 1
                 window.currentPage = 0
@@ -1165,8 +963,7 @@ ApplicationWindow {
                     width: rowText.implicitWidth + Theme.spacingXl * 2
                     height: banner._itemH
                     radius: Theme.radiusSm
-                    // 琥珀色不放进 Theme：只在这类提示用，加进主题表反而
-                    // 增加维护面（且 warningColor 是给深色背景调的，做底色偏暗）
+                    // 琥珀色不放进 Theme：只在这类提示用，且 warningColor 做底色偏暗
                     color: row.modelData.warn
                            ? (Theme.dark ? "#3A2E12" : "#FFF4D6")
                            : Theme.accentSoft
@@ -1213,10 +1010,7 @@ ApplicationWindow {
             }
         }
 
-        // **每条各自倒计时**。
-        //
-        // 现在每条带自己的 `life`，到点各自退场
-        // （普通信息与琥珀警告现在统一 5 秒，见上方 _infoLife/_warnLife）。
+        // 每条各自倒计时：带自己的 life，到点各自退场（统一 5 秒，见 _infoLife/_warnLife）。
         Timer {
             id: bannerTimer
             interval: 500                     // 每 0.5 秒结算一次
@@ -1225,8 +1019,8 @@ ApplicationWindow {
             onTriggered: {
                 var list = banner.messages.slice()
                 var kept = []
-                for (var i = 0; i < list.length; i++) {
-                    var m = list[i]
+                for (let i = 0; i < list.length; i++) {
+                    const m = list[i]
                     // 拷贝一份再改（var 数组里的对象就地改不发通知）
                     kept.push({
                         "text": m.text, "warn": m.warn,
@@ -1236,7 +1030,7 @@ ApplicationWindow {
                 }
                 // 全部过期就清空（避免留下 life 为负的死项）
                 var alive = []
-                for (var j = 0; j < kept.length; j++)
+                for (let j = 0; j < kept.length; j++)
                     if (kept[j].life > 0)
                         alive.push(kept[j])
                 banner.messages = alive
@@ -1246,7 +1040,7 @@ ApplicationWindow {
 
 
 
-    // ---- 扫描进度反馈：写进窗口标题（QML 无状态栏，暂用标题承载）----
+    // ---- 扫描开始 / 结果播报 ----
     Connections {
         target: typeof scanner !== "undefined" && scanner ? scanner : null
 
@@ -1255,27 +1049,15 @@ ApplicationWindow {
                 banner.show("开始扫描…")
         }
 
-        // **过程日志不再进顶部提示条**。
-        //
-        // 顶部提示条只承载**结论**：扫描完成 / 联网失败 / 扫描失败
-        // （分别见 onFinished / onMatchFailed / onFailed）。
+        // 过程日志不再进顶部提示条（它只承载结论：见 onFinished / onMatchFailed / onFailed）。
         function onLogMessage(msg) {
-            // 有意留空：分工调整后，过程日志归状态栏。
-            // 保留这个空实现是为了让"这里接过 onLogMessage、但故意不播报"
-            // 这件事在代码里可见，避免以后有人以为漏了而补回去。
+            // 有意留空：过程日志归状态栏；保留空实现是为了让「故意不播报」在代码里可见。
         }
 
-        // 扫描结果的统一播报（**只在这里播一次**）。
-        //
-        // 文案**由后端给**（`scanner.resultSummary`），这里不再自己拼 ——
-        // 数量推不出结论：详情页重扫一条**已经关联 Bangumi** 的条目时，
-        // 扫描走 manual 记录保护、**跳过重新匹配**，`matched` 恒为 0，
-        // 而旧版据此报"扫描完成：未匹配"。
-        // 各种情形（重扫 / 添加动漫勾没勾匹配 / 空目录）的措辞见
-        // `ScannerBridge._make_summary`。
-        //
-        // **注意与上面那条琥珀警告的分工**：结论只说一句，失败原因由
-        // onMatchFailed 的黄条负责，这里复述一遍只会让两条内容重叠。
+        // 扫描结果统一在这里播一次。文案由后端 scanner.resultSummary 给，不在这里拼：
+        // 详情页重扫已关联条目会跳过重新匹配，matched 恒为 0，据此拼会误报「未匹配」
+        // （措辞见 ScannerBridge._make_summary）。
+        // 结论只说一句，失败原因由 onMatchFailed 的黄条负责。
         function onFinished(matched, pending) {
             if (scanner.resultSummary !== "")
                 banner.show(scanner.resultSummary)

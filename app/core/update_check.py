@@ -1,29 +1,18 @@
-"""检查更新：拿 GitHub Releases 的最新 tag 与本地版本比。
+"""检查 GitHub Releases 最新版本并解析安装包资产。
 
-**只做"提示"，不做自动更新**（取舍）：
-自动更新要下载新包、替换**正在运行**的 exe、再重启自己 —— Windows 上这
-必须先把 exe 改名或用外部脚本接续，还要处理下载校验、杀软误报、失败回滚。
-对一个自用工具，投入产出比太低。这里只回答"有没有新版"，剩下的交给用户
-点「打开发布页」自己去下。
-
-**为什么走 GitHub API 而不是自己搭一个版本接口**：仓库是公开的
-（`SwtycC/Anime-Marker`），匿名读 API 就够（限 60 次/小时/IP，手动点 +
-启动查一次的量级完全够），不用在包里塞 token、也不用维护服务端。
-
-**永不抛异常**：检查更新是个"锦上添花"的动作，断网/限流/仓库改名都不该
-影响主流程，也不该弹错误框。所有失败都收敛成 `UpdateInfo.state`。
-
-**自动检查一天只做一次**（见 `auto_check_due` / `mark_auto_checked`）：
-启动时那次静默检查只在"今天还没查过"时发出去，同一天之后再开软件不再自动
-发请求，想查就点「检查更新」。
+匿名 API 限流（403）时回退到 releases/latest 的 302 重定向取 tag，
+再按发布命名约定拼下载地址；兜底路径无摘要，由 updater 校验版本资源。
+所有失败都收敛到 UpdateInfo.state，不抛异常。
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import date
+from urllib.parse import quote, unquote, urlparse
 
 import requests
 
@@ -32,54 +21,166 @@ from app.core.bangumi_api import describe_connection_error, is_server_side_error
 
 log = logging.getLogger(__name__)
 
-#: 发布源。与 `app/__init__.py` 里 USER_AGENT 写的主页保持一致 ——
-#: 两处指向同一个仓库，改名时记得一起改。
+#: 与 app/__init__.py 的 USER_AGENT 主页保持一致，改仓库名时同步修改。
 REPO = "SwtycC/Anime-Marker"
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases"
+RELEASES_LATEST = f"https://github.com/{REPO}/releases/latest"
 REPO_PAGE = f"https://github.com/{REPO}"
 ISSUES_NEW = f"https://github.com/{REPO}/issues/new"
 
-#: 请求超时（秒）。检查更新不该让用户等 —— 8 秒已经足够宽容。
+#: 请求超时（秒）。
 TIMEOUT = 8.0
+
+#: 与 anime_marker.iss 的 OutputBaseFilename 一致。
+SETUP_ASSET_PREFIX = "AnimeMarker-Setup-"
+SETUP_ASSET_SUFFIX = ".exe"
 
 
 @dataclass
 class UpdateInfo:
-    """检查更新的结果。
+    """一次检查更新的结果。
 
-    `state` 四态，调用方据此决定说什么（**别只看"有没有 tag"**，
-    "没发布过"和"查失败"对用户是两件事）：
-
-        "newer"      —— 有比本地新的版本，`tag` / `url` 有效
+    state:
+        "newer"      —— 有比本地新的版本，tag / url 有效
         "latest"     —— 已是最新
-        "no_release" —— 仓库里还没有发布过版本
-                        （GitHub 对"没有 release"返回 404；
-                        注意仓库被改名/删除也是 404，这里不区分 ——
-                        那种情况本来也没法给出更有用的信息）
-        "failed"     —— 网络 / 限流 / 其它 HTTP 错误，`error` 里有原因
+        "no_release" —— 仓库还没有发布过版本（与网络失败区分）
+        "failed"     —— 网络 / 限流 / HTTP 错误，原因见 error
+
+    asset_url 为空表示发布未附带安装包或状态不是 "newer"；
+    asset_digest 形如 `sha256:<hex>`，重定向兜底路径下为空串。
     """
 
     state: str
     tag: str = ""
     url: str = RELEASES_PAGE
     error: str = ""
+    asset_url: str = ""
+    asset_name: str = ""
+    asset_size: int = 0
+    asset_digest: str = ""
+
+
+def pick_setup_asset(assets: object, tag: str = "") -> dict | None:
+    """从发布资产中挑出与版本匹配的 Inno 安装包。
+
+    Args:
+        assets: GitHub release JSON 的 assets 字段，非列表按空处理。
+        tag: 远端版本号；文件名精确匹配 tag 时优先，否则取第一个匹配项。
+
+    Returns:
+        选中的资产字典；无匹配返回 None。
+    """
+    if not isinstance(assets, list):
+        return None
+    candidates: list[dict] = []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if (name.startswith(SETUP_ASSET_PREFIX)
+                and name.lower().endswith(SETUP_ASSET_SUFFIX)
+                and url):
+            candidates.append(asset)
+    if not candidates:
+        return None
+    version = tag.strip().lstrip("vV")
+    want = f"{SETUP_ASSET_PREFIX}{version}{SETUP_ASSET_SUFFIX}".lower()
+    for asset in candidates:
+        if str(asset.get("name") or "").lower() == want:
+            return asset
+    return candidates[0]
+
+
+def _asset_int(asset: dict | None, key: str) -> int:
+    """读取资产整数字段，缺失或非法时返回 0。"""
+    if not asset:
+        return 0
+    try:
+        return int(asset.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _build_asset_url(tag: str) -> tuple[str, str]:
+    """按发布命名约定返回 (安装包文件名, 下载地址)。"""
+    version = tag.strip().lstrip("vV")
+    name = f"{SETUP_ASSET_PREFIX}{version}{SETUP_ASSET_SUFFIX}"
+    url = (f"{REPO_PAGE}/releases/download/{quote(tag, safe='')}/"
+           f"{quote(name, safe='')}")
+    return name, url
+
+
+def _rate_limit_error(resp) -> str:
+    """把 403 限流响应转为带恢复时间的提示文案。"""
+    detail = ""
+    try:
+        reset = int(resp.headers.get("X-RateLimit-Reset") or 0)
+    except (TypeError, ValueError):
+        reset = 0
+    if reset > 0:
+        seconds = reset - int(time.time())
+        if seconds > 0:
+            minutes = max(1, (seconds + 59) // 60)
+            detail = f"，约 {minutes} 分钟后恢复"
+    return f"请求过于频繁（GitHub 限流{detail}），稍后再试"
+
+
+def _fetch_latest_via_redirect(timeout: float, proxy: str) -> UpdateInfo | None:
+    """通过 releases/latest 重定向取 tag，绕过 API 限流。
+
+    Args:
+        timeout: 请求超时，秒。
+        proxy: 代理地址，空串走系统代理。
+
+    Returns:
+        按命名约定构造资产信息的 UpdateInfo；失败返回 None。
+    """
+    try:
+        resp = requests.get(
+            RELEASES_LATEST,
+            timeout=timeout,
+            proxies=({"http": proxy, "https": proxy} if proxy else None),
+            headers={"User-Agent": USER_AGENT},
+            allow_redirects=False,
+        )
+    except Exception as e:  # noqa: BLE001 —— 兜底失败交给调用方报错
+        log.info("检查更新兜底失败（网络）：%s",
+                 describe_connection_error(e) or e)
+        return None
+    if resp.status_code not in (301, 302, 303, 307, 308):
+        log.info("检查更新兜底失败：HTTP %s", resp.status_code)
+        return None
+    location = str(resp.headers.get("Location") or "").strip()
+    marker = "/releases/tag/"
+    path = urlparse(location).path
+    if marker not in path:
+        log.info("检查更新兜底失败：重定向地址里没有 tag（%s）", location)
+        return None
+    tag = unquote(path.split(marker, 1)[1].strip("/"))
+    if not tag:
+        return None
+    url = (location if location.startswith("https://")
+           else f"{REPO_PAGE}/releases/tag/{quote(tag, safe='')}")
+    state = "newer" if is_newer(tag) else "latest"
+    log.info("检查更新（重定向兜底）：远端 %s / 本地 %s → %s",
+             tag, __version__, state)
+    if state != "newer":
+        return UpdateInfo(state, tag=tag, url=url)
+    name, asset_url = _build_asset_url(tag)
+    return UpdateInfo(state, tag=tag, url=url,
+                      asset_url=asset_url, asset_name=name)
 
 
 def parse_version(text: str) -> tuple[int, ...]:
-    """`v1.2.3` / `1.2.3` / `1.2` → 整数元组，用于比较。
+    """把版本号解析为数字元组，忽略预发布后缀以免 rc 版被判成更新。
 
-    **不能用字符串比**：字典序下 `"1.0.10" < "1.0.9"` 成立 ——
-    真发了 1.0.10 会被判成"没有更新"。拆成元组比才是对的。
+    Args:
+        text: 版本号字符串，可带 v 前缀与 -/+ 后缀。
 
-    先砍掉预发布/构建后缀（`-rc1` / `-beta.2` / `+build`），再剥前缀 `v`，
-    最后取数字段；取不到数字就当 0（`""` → `(0,)`），保证比较永不抛异常。
-    最多取 4 段，防住"版本号被人写成含时间戳"这种怪数据。
-
-    **为什么必须砍后缀**：直接抓数字的话
-    `v1.3.0-rc1` → `(1, 3, 0, 1)`，比 `1.3.0` 的 `(1, 3, 0)` **大** ——
-    于是拿一个 rc 版本去催用户更新。砍掉后两者相等，判"没有更新"。
-    宁可漏报一次，也不要拿预发布版骚扰人。
+    Returns:
+        最多 4 段的整数元组；取不到数字时返回 (0,)。
     """
     core = re.split(r"[-+]", (text or "").strip(), maxsplit=1)[0]
     nums = re.findall(r"\d+", core.lstrip("vV"))
@@ -87,12 +188,14 @@ def parse_version(text: str) -> tuple[int, ...]:
 
 
 def is_newer(remote: str, local: str = __version__) -> bool:
-    """远端版本是否比本地新。
+    """判断远端版本是否高于本地版本。
 
-    **比较前把两个元组补齐到等长**：`(1, 2, 0) > (1, 2)`
-    在 Python 里成立（等前缀时更长的那个更大），于是远端 `1.2.0` 与本地
-    `1.2` 会被判成"有新版本" —— 而这俩是同一个版本。补零后相等，
-    判"没有更新"。
+    Args:
+        remote: 远端 tag。
+        local: 本地版本号，默认当前 __version__。
+
+    Returns:
+        补零对齐后再比较，远端更大时为 True。
     """
     a, b = parse_version(remote), parse_version(local)
     width = max(len(a), len(b))
@@ -102,15 +205,17 @@ def is_newer(remote: str, local: str = __version__) -> bool:
 
 
 def _proxy_hint(exc: Exception, proxy: str) -> str:
-    """失败原因后面补一句"走的是哪个代理"（空串 = 不加）。
+    """给网络错误补充实际使用的代理信息。
 
-    与 `BangumiClient._network_hint` 同一套判断，只是这里没有会话：
-    用户填了就用填的那个，留空则把**实际生效的系统代理**读出来
-    （`get_environ_proxies`）——留空不等于"没走代理"，不点明的话
-    用户会以为程序压根没走代理。
+    Args:
+        exc: 抓取过程中的异常。
+        proxy: 用户填写的代理，空串表示走系统代理。
+
+    Returns:
+        以“ —— 已走代理/系统代理 …”开头的后缀；服务端 5xx 或无代理时为空串。
     """
     if is_server_side_error(exc):
-        return ""                      # 服务端 5xx：流量已通，别引去查代理
+        return ""
     if proxy:
         return f" —— 已走代理 {proxy.split('://')[-1]}"
     try:
@@ -122,47 +227,44 @@ def _proxy_hint(exc: Exception, proxy: str) -> str:
 
 
 def fetch_latest(timeout: float = TIMEOUT, proxy: str = "") -> UpdateInfo:
-    """问一次 GitHub，返回 `UpdateInfo`。**不抛异常**（见模块说明）。
+    """查询 GitHub 最新发布并返回版本比对结果，不抛异常。
 
-    `proxy` 是设置页「代理」里填的那个（空串 = 不指定，走系统代理）——
-    与 Bangumi 客户端同一口径，见下面 `proxies` 的说明。
+    Args:
+        timeout: 请求超时，秒。
+        proxy: 设置页代理，空串走系统代理。
+
+    Returns:
+        UpdateInfo；API 限流时自动走重定向兜底。
     """
     try:
         resp = requests.get(
             API_LATEST,
             timeout=timeout,
-            # **必须逐请求显式传**，不能只靠环境/系统代理：GitHub 在国内
-            # 基本只有走代理才通，而设置页那个代理本应用只在 Bangumi 侧用过
-            # 不传的话"填了代理"对检查更新无效，表现为"API 能通、检查更新永远失败"。
-            #
-            # 显式 `proxies=` 的优先级**高于**环境代理（见 requests 的
-            # `Session.request` → `merge_setting(proxies, self.proxies)`），
-            # 所以填了就一定用它；留空传 `None` 才是"交给系统代理"
-            # —— 与 `rss_feed.fetch` 同一套写法。
+            # 显式 proxies 优先级高于环境代理；留空传 None 才交给系统代理。
             proxies=({"http": proxy, "https": proxy} if proxy else None),
-            # GitHub 要求带 User-Agent（缺了会 403）；这里复用项目那份 ——
-            # 里面的联系方式也正是"出问题该找谁"。
+            # 缺少 User-Agent 会被 GitHub 403；复用项目统一 UA。
             headers={"User-Agent": USER_AGENT,
                      "Accept": "application/vnd.github+json"},
         )
     except Exception as e:
         hint = describe_connection_error(e)
-        # 只有**已归类为网络问题**的失败才补"走的是哪个代理"：GitHub 连不
-        # 上时，"填了代理却没生效"和"代理生效了但节点不通"是两件事，光看
-        # "网络不通"分不出来。认不出来的错误（如响应不是 JSON）原样报
-        # —— 口径与 Bangumi 侧 `BangumiClient._network_hint` 完全一致。
+        # 仅已归类为网络问题时追加代理提示，未知错误原样返回。
         msg = (hint + _proxy_hint(e, proxy)) if hint else str(e)
         log.info("检查更新失败（网络）：%s", msg)
         return UpdateInfo("failed", error=msg)
 
     if resp.status_code == 404:
-        # 没发布过任何 release（见 UpdateInfo 的说明）
+        # 未发布过版本；仓库改名/删除同样返回 404，不区分。
         log.info("检查更新：仓库还没有发布过版本")
         return UpdateInfo("no_release")
     if resp.status_code == 403:
-        # 匿名请求被限流（60 次/小时/IP）。正常用量碰不到，值得单独记一笔。
+        # 匿名 API 每 IP 每小时 60 次，共享出口很容易打满。
+        log.info("检查更新：GitHub API 限流（403），改走 releases/latest 重定向兜底")
+        fallback = _fetch_latest_via_redirect(timeout, proxy)
+        if fallback is not None:
+            return fallback
         log.info("检查更新失败：GitHub API 限流")
-        return UpdateInfo("failed", error="请求过于频繁（GitHub 限流），稍后再试")
+        return UpdateInfo("failed", error=_rate_limit_error(resp))
     if resp.status_code != 200:
         log.info("检查更新失败：HTTP %s", resp.status_code)
         return UpdateInfo("failed", error=f"HTTP {resp.status_code}")
@@ -179,31 +281,28 @@ def fetch_latest(timeout: float = TIMEOUT, proxy: str = "") -> UpdateInfo:
         return UpdateInfo("failed", error="发布信息里没有版本号")
     state = "newer" if is_newer(tag) else "latest"
     log.info("检查更新：远端 %s / 本地 %s → %s", tag, __version__, state)
-    return UpdateInfo(state, tag=tag, url=url)
+    asset = pick_setup_asset(data.get("assets"), tag) if state == "newer" else None
+    if asset is None and state == "newer":
+        log.info("检查更新：发布 %s 里没有找到安装包资产", tag)
+    return UpdateInfo(
+        state, tag=tag, url=url,
+        asset_url=str(asset.get("browser_download_url") or "") if asset else "",
+        asset_name=str(asset.get("name") or "") if asset else "",
+        asset_size=_asset_int(asset, "size"),
+        asset_digest=str(asset.get("digest") or "") if asset else "",
+    )
 
 
-# ---------- 跨进程的记账（config.ini 的 `[update]`）----------
-#
-# 两笔账，都用配置文件而不是内存变量 —— 判的是"今天"和"上次查到什么"这种
-# 跨进程的概念，一关软件就忘了等于没做：
-#
-#   last_auto_check —— 那次自动检查是哪天发出的（一天只发一次）
-#   latest_tag      —— 上次查到确实比本地新的版本号（小红点据此长亮）
-#
-# **为什么按"发出请求"记 last_auto_check，而不是"查成功"记账**（取舍）：
-# 若只有成功才记账，那么断网/被墙时每次开软件都会再来一次 —— 而这恰恰是
-# 最常失败的情形（本程序用户多在国内直连 GitHub API），等于"一天一次"
-# 在最该省的地方失效，还要每次开机白等 8 秒。
-# 所以：**请求发出即算今天的份**，失败不重试，用户仍可随时手动查
-# （手动那条路不受任何限制，见 AppMenuBridge）。
+# ---------- 跨进程记账（config.ini 的 [update]）----------
+# last_auto_check 按请求发出记账而非成功；latest_tag 仅在结果确定时覆盖。
 
 
 def _save_quietly(config, what: str) -> None:
-    """写盘失败（只读、被占用、盘满）**不抛**。
+    """保存配置，失败只记日志不抛异常。
 
-    调用点都在 Qt 槽里（定时器到点 / 检查结果回来），那里冒异常会牵连整个
-    程序 —— 而这两笔账丢了，最坏结果不过是下次开软件多查一次、小红点晚亮
-    一次，不值得冒那个险。
+    Args:
+        config: Config 实例。
+        what: 保存内容的描述，用于日志。
     """
     try:
         config.save()
@@ -212,43 +311,53 @@ def _save_quietly(config, what: str) -> None:
 
 
 def today_str() -> str:
-    """本地日期 `YYYY-MM-DD`（用本地时区 —— "今天"是按用户的手表算的）。"""
+    """返回本地日期字符串 YYYY-MM-DD。"""
     return date.today().isoformat()
 
 
 def auto_check_due(config, today: str | None = None) -> bool:
-    """今天是否**还没**做过那次自动检查。
+    """判断今天是否尚未执行自动检查。
 
-    读不到/值不合法（用户手改过配置）都当成"没查过" —— 结果只是多发一次
-    请求，比"永远不再自动查"安全。
+    Args:
+        config: Config 实例。
+        today: 指定日期，默认取本地今天。
+
+    Returns:
+        今天还没查过时返回 True。
     """
     return config.get("update", "last_auto_check", "") != (today or today_str())
 
 
 def mark_auto_checked(config, today: str | None = None) -> None:
-    """记下"今天的自动检查已经发出去了"。"""
+    """记录今天已发起自动检查，失败不重试。
+
+    Args:
+        config: Config 实例。
+        today: 指定日期，默认取本地今天。
+    """
     config.set("update", "last_auto_check", today or today_str())
     _save_quietly(config, "自动检查日期")
 
 
 def load_known_newer(config) -> str:
-    """读出上次查到的"确实比本地新"的版本号（没有则空串）。
+    """读取上次记录的更新 tag，已不比本地新时返回空串。
 
-    **为什么还要复判一次 `is_newer`**：这笔记账是上次运行写的，之后用户完全
-    可能自己下载新版装上了 —— 本地版本一涨，同一个 tag 自然就不再"新"，
-    红点自己就灭了。不用任何额外的清理逻辑，也不会出现"装完新版还一直催
-    更新"这种最讨人嫌的 bug。
+    Args:
+        config: Config 实例。
+
+    Returns:
+        仍比本地新的 tag；无记录或已过期时返回空串。
     """
     tag = config.get("update", "latest_tag", "").strip()
     return tag if is_newer(tag) else ""
 
 
 def remember_latest(config, tag: str = "") -> None:
-    """记下最新的版本号。
+    """记录远端最新版本号，空串表示确认无更新。
 
-    `tag` 为空串 = **确认过没有新版**（把记账清掉，红点随之灭）；
-    只在真拿到确定的答案时才调用 —— 断网/限流时**不要**动它，
-    否则查失败会把上次查到的"有新版本"抹掉，红点白亮过一场又灭了。
+    Args:
+        config: Config 实例。
+        tag: 最新版本号；仅在结果确定时调用。
     """
     config.set("update", "latest_tag", (tag or "").strip())
     _save_quietly(config, "最新版本号")

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 APP_NAME = "AnimeMarker"
@@ -81,6 +82,13 @@ def fonts_dir() -> Path:
 
 def logs_dir() -> Path:
     p = app_data_dir() / "logs"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def update_temp_dir() -> Path:
+    """自动更新安装包的临时下载目录（系统临时目录下，不进用户数据）。"""
+    p = Path(tempfile.gettempdir()) / "AnimeMarker" / "update"
     p.mkdir(parents=True, exist_ok=True)
     return p
 

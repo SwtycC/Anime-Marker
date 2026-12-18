@@ -41,3 +41,4 @@ ConfirmDialog 1.0 ConfirmDialog.qml
 CollectTypeSelector 1.0 CollectTypeSelector.qml
 SubscriptionForm 1.0 SubscriptionForm.qml
 RssDownloaderDialog 1.0 RssDownloaderDialog.qml
+UpdateDialog 1.0 UpdateDialog.qml
