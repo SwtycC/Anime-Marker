@@ -878,7 +878,9 @@ Item {
                         id: autoUploadBox
                         objectName: "autoUploadBox"
                         checked: root.getBool("bangumi.auto_upload", true)
-                        text: "启用（失败后会在恢复联网时自动补传）"
+                        text: checked
+                              ? "启用（失败后会在恢复联网时自动补传）"
+                              : "已关闭（只记本地，需手动补传）"
                     }
                 }
 
@@ -894,7 +896,9 @@ Item {
                         id: autoCompleteBox
                         objectName: "autoCompleteBox"
                         checked: root.getBool("bangumi.auto_complete_watched", true)
-                        text: "每集都看过后，自动把该动漫标记为「看过」"
+                        text: checked
+                              ? "每集都看过后，自动把该动漫标记为「看过」"
+                              : "已关闭（每集都看完后不会自动标记「看过」）"
                     }
                 }
             }
@@ -1063,7 +1067,9 @@ Item {
                         id: enableLsBox
                         objectName: "enableLsBox"
                         checked: root.getBool("launcher.enable_ls", true)
-                        text: "播放前启用小黄鸭插帧"
+                        text: checked
+                              ? "播放前启用小黄鸭插帧"
+                              : "已关闭（播放前不启用小黄鸭插帧）"
                     }
                 }
 
@@ -1179,7 +1185,9 @@ Item {
                         objectName: "exitPlayerOnTriggerBox"
                         checked: root.getBool(
                             "monitor.exit_player_on_trigger", false)
-                        text: "退出播放器并把本软件显示到最前"
+                        text: checked
+                              ? "退出播放器并把本软件显示到最前"
+                              : "已关闭（只标记看过，不退出播放器）"
                     }
                 }
             }
@@ -1268,7 +1276,9 @@ Item {
                         id: extraShowBox
                         objectName: "extraShowBox"
                         checked: root.getBool("scanner.extra_show", true)
-                        text: "启用（关闭后附加内容完全不显示，仅保留正片）"
+                        text: checked
+                              ? "启用（关闭后附加内容完全不显示，仅保留正片）"
+                              : "已关闭（附加内容完全不显示，仅保留正片）"
                         // 关闭时联动置灰下面的编号开关
                         onToggled: function (checked) {
                             root.setValue("scanner.extra_show", checked)
@@ -1288,7 +1298,9 @@ Item {
                         // 外层关闭时置灰；值保留，重新打开即恢复。
                         // 绑定控件当前状态而非已保存值，未保存时也能立即联动。
                         enabled: extraShowBox.checked
-                        text: "启用（关闭后附加内容在正片之后顺延编号）"
+                        text: checked
+                              ? "启用（关闭后附加内容在正片之后顺延编号）"
+                              : "已关闭（附加内容在正片之后顺延编号）"
                     }
                 }
 
@@ -1301,7 +1313,9 @@ Item {
                         id: epAlignOrderBox
                         objectName: "epAlignOrderBox"
                         checked: root.getBool("scanner.ep_align_order", true)
-                        text: "启用（关闭后对不上号的集保持本地编号，标题用文件名）"
+                        text: checked
+                              ? "启用（关闭后对不上号的集保持本地编号，标题用文件名）"
+                              : "已关闭（对不上号的集保持本地编号，标题用文件名）"
                     }
                 }
             }
@@ -1419,7 +1433,9 @@ Item {
                         id: qbAutoStartBox
                         objectName: "qbAutoStartBox"
                         checked: root.getBool("qbittorrent.auto_start", false)
-                        text: "连不上时自动启动 qBittorrent"
+                        text: checked
+                              ? "连不上时自动启动 qBittorrent"
+                              : "已关闭（连不上时不自动启动 qBittorrent）"
                     }
                 }
             }
@@ -1447,7 +1463,9 @@ Item {
                         id: rssPollOnStartBox
                         objectName: "rssPollOnStartBox"
                         checked: root.getBool("rss.poll_on_start", true)
-                        text: "启动时检查并定时轮询"
+                        text: checked
+                              ? "启动时检查并定时轮询"
+                              : "已关闭（仅手动点「立即检查」时抓取）"
                     }
                 }
 
@@ -1475,7 +1493,9 @@ Item {
                         id: rssAutoBox
                         objectName: "rssAutoBox"
                         checked: root.getBool("rss.auto_download", false)
-                        text: "启用自动下载（关闭时命中新集仅入库为待确认）"
+                        text: checked
+                              ? "启用自动下载（关闭时命中新集仅入库为待确认）"
+                              : "已关闭（命中新集仅入库为待确认）"
                     }
                 }
             }
