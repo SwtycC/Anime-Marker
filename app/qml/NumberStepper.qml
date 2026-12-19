@@ -1,16 +1,8 @@
 import QtQuick
 
-// 数值输入：输入框 +「−」「+」独立按钮。
-//
-// 与旧版 NumberField（app/ui/num_inputs.py）一致：
-// 不用 QSpinBox 那种内嵌按钮（间距拉不开），改为独立按钮 + 显式间距。
-// 也不响应滚轮（TextInput 天然不绑滚轮），避免误改数值。
-//
-// 布局：[−] [输入框] [单位] [+]
-// 单位（`suffix`）在输入框**外面**，是为了让"秒"这类单位不可编辑、
-// 也不参与输入框宽度计算 —— 否则「3 秒」和「0.90」（无单位）两行的
-// 输入框宽度会不一致，右边缘无法对齐。
-// 位置在输入框与加号**之间**：读起来是「3.0 秒」，跟随数值更直观。
+// 数值输入：[−] [输入框] [单位] [+]，不响应滚轮（避免误改数值）。
+// 单位放在输入框外且位于加号前：不可编辑、不参与宽度计算，
+// 各行输入框按同一公式算宽度，右边缘才能对齐。
 Item {
     id: root
 
@@ -26,30 +18,22 @@ Item {
     implicitWidth: 220
     implicitHeight: 34
 
-    // 禁用态：整体降透明度 + 关掉内部交互。
-    //
-    // **必须显式处理**（踩坑，与 CheckBoxLine 同一个坑）：`Item` 的
-    // `enabled: false` **不会**自动禁用子项 —— 下面的两个 MouseArea
-    // 和 TextInput 都是独立 Item，不显式跟上的话，按钮看起来变灰了、
-    // 点下去照样改数值（用户会以为设置坏了）。而 TextInput 更是会
-    // 直接抢焦点，光标还能进到框里打字。
+    // Item 的 enabled: false 不会传给子项，须显式关掉两个 MouseArea 与 TextInput，
+    // 否则按钮变灰仍能点、输入框还能抢焦点。
     opacity: enabled ? 1.0 : 0.45
     Behavior on opacity { NumberAnimation { duration: Theme.durFast } }
 
     readonly property int _btnSize: 30
 
     function format(v) {
-        // **单位（suffix）不拼在这里**：输入框只放纯数字，单位由 inputRow
-        // 末尾的 Text 显示（见下方 suffixLabel）。早期版本拼进 TextInput，
-        // 于是"秒"会被当成可编辑内容（光标能进去、选中会一起复制），
-        // 且各行的输入框宽度会被单位长度悄悄改掉。
+        // 只输出纯数字：单位由 suffixLabel 单独显示，拼进输入框会被当成可编辑内容。
         return root.decimals > 0 ? v.toFixed(root.decimals) : String(Math.round(v))
     }
 
     function clamp(v) {
         var x = Math.min(root.maximum, Math.max(root.minimum, v))
         if (root.decimals > 0) {
-            var f = Math.pow(10, root.decimals)
+            const f = Math.pow(10, root.decimals)
             return Math.round(x * f) / f
         }
         return Math.round(x)
@@ -66,26 +50,25 @@ Item {
     }
 
     function nudge(dir) {
-        // 浮点步进会累积误差（0.95 + 0.05 = 1.0000000000000002），
-        // 故先按 decimals 定标再运算。
+        // 先按 decimals 定标再步进，避免浮点误差累积（0.95 + 0.05 → 1.0000000000000002）。
         var f = Math.pow(10, root.decimals)
         var scaled = Math.round(root.value * f) + dir * Math.round(root.step * f)
         setValue(scaled / f, true)
     }
 
     function commit() {
-        // 输入框里只有数字（见 format 说明），无需再剥离 suffix；
-        // 但仍容忍用户手打了 "3秒" 这类内容 —— parseFloat 会取到 3。
+        // 容忍手打 "3秒" 这类内容（parseFloat 会取到 3）；非法输入还原。
         var v = parseFloat(edit.text.trim())
         if (isNaN(v)) {
             edit.text = format(root.value)   // 非法输入还原
             return
         }
         setValue(v, true)
+        // setValue 在值未变时会提前返回（如边打边同步后），文本仍须按规范格式回显
+        edit.text = format(root.value)
     }
 
-    /// 诊断用：导出四段（减号 / 输入框 / 单位 / 加号）的几何，
-    /// 便于脚本核对「单位是否真的夹在输入框与加号之间」。
+    /// 导出四段布局的几何与顺序判据，供诊断脚本核对。
     function debugLayout() {
         return {
             "minusX": Math.round(minusBtn.x),
@@ -108,14 +91,7 @@ Item {
     }
 
     // ---- 四段式布局：减号 | 输入框 | 单位 | 加号 ----
-    //
-    // 现在用一个 Row 从左到右顺序排列，间距统一为 spacingMd，
-    // 天然形成「− [输入框] 单位 +」的组合。注意 Row 不会拉伸子项，
-    // 因此输入框必须显式给宽度（不能用 fillWidth）。
-    //
-    // **单位在输入框外**：这样"秒"不可编辑，且输入框宽度 =
-    // 总宽 − 两个按钮 − 单位宽 − 三段间距，各行按同一公式算出来，
-    // 右边缘（`+` 的右边）自然对齐。
+    // Row 不拉伸子项，输入框宽度须显式算：总宽 − 两个按钮 − 单位 − 三段间距。
     Row {
         id: row
         anchors.fill: parent
@@ -155,7 +131,7 @@ Item {
             }
         }
 
-        // 输入框：宽度 = 总宽 − 两个按钮 − 单位 − 三段间距
+        // 输入框
         Rectangle {
             id: field
             anchors.verticalCenter: parent.verticalCenter
@@ -187,14 +163,8 @@ Item {
                 // 允许鼠标拖选（默认 false，框里的字选不中）。
                 selectByMouse: true
 
-                // **聚焦时整段选中** —— 这是"手打能不能用"的关键。
-                //
-                // 不选中的话，点进来的光标落在**点击处**（点"8080"中间就是第 2 位），
-                // 于是敲的数字是**插进数字中间**而不是替换：8080 → 敲 9 → 80980 →
-                // 连敲变成 8012380 → 失焦提交时被 clamp 截到上限 65535。
-                // 用户看到的现象就是"打不进去，只能靠 ± 和退格"。
-                // 整段选中后：敲的第一个字符直接替换整个值（3.0 这种小数也能整段重打），
-                // 想局部改就**再点一下**——那时 activeFocus 没变、不触发这里，光标正常落位。
+                // 聚焦时整段选中：不选的话输入会插在光标处而非替换（8080 敲 9 变 80980）；
+                // 想局部改再点一下（焦点未变，不会再全选）。
                 onActiveFocusChanged: {
                     if (activeFocus)
                         selectAll()
@@ -203,22 +173,21 @@ Item {
                 }
 
                 onEditingFinished: root.commit()
+
+                // 边打边同步 value：点「保存」时输入框不会失焦，只靠 commit() 会漏掉
+                // 刚输入的值（如 0.935 被存成旧值 0.93）。非法/空输入不覆盖，失焦时再还原。
+                onTextChanged: {
+                    if (!activeFocus)
+                        return
+                    var v = parseFloat(edit.text.trim())
+                    if (!isNaN(v))
+                        root.value = root.clamp(v)
+                }
             }
 
-            // 指针层：**数字框上的指针要像文本框一样是 I 字形**。
-            //
-            // 必须显式加这一层：**裸 `TextInput` 的指针是箭头**，不是 I 字形
-            // （`AppTextField` 同样是靠自己那层 MouseArea 才有的 I 字形）。
-            // 本组件原来没有这一层，所以数字框上的指针一直是箭头。
-            //
-            // 三条都要照抄，缺一不可：
-            //   - `acceptedButtons: Qt.NoButton` + `enabled: false`：不吃任何事件，
-            //     点击/拖选照常落到下层 TextInput；
-            //     只提供光标形状 —— **`cursorShape` 不受 `enabled` 约束**。
-            //   - `anchors.fill: parent` 铺满整个输入框（含左右内边距），
-            //     而不是只盖住文字那一小条。
-            //   - 禁用态给箭头，与 `AppTextField` 只读态给箭头保持一致 ——
-            //     这栏不能改，就不要暗示它能点。
+            // 指针层：裸 TextInput 的指针是箭头，须靠这层 MouseArea 提供 I 字形。
+            // enabled: false + acceptedButtons: NoButton 只给光标形状、不吃事件
+            // （cursorShape 不受 enabled 约束）；铺满整框，禁用态给箭头。
             MouseArea {
                 anchors.fill: parent
                 hoverEnabled: true
@@ -228,8 +197,7 @@ Item {
             }
         }
 
-        // 单位：夹在输入框与加号之间（不可编辑、不参与数值解析）。
-        // 空 suffix 时整段不占位（visible=false + field 的宽度公式里排除）。
+        // 单位：不可编辑、不参与解析；空 suffix 时不占位（field 宽度公式里也排除）。
         Text {
             id: suffixLabel
             anchors.verticalCenter: parent.verticalCenter

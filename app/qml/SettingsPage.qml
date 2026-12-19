@@ -2,13 +2,11 @@ import QtQuick
 import QtQuick.Controls
 
 // 设置页：Bangumi / 路径 / 启动器 / 监控 / 扫描与匹配 / qBittorrent / RSS / 界面。
-//
 // 数据流：
 //   进入页面 → settingsBridge.getAll() → 填充各控件
 //   点「保存」→ 组装 values 字典 → settingsBridge.saveAll(values)
 //
-// 「界面」区块是唯一即时生效的部分（主题），其余需保存后由
-// QmlApp 重建依赖服务。
+// 「界面」区是唯一即时生效的部分（主题），其余保存后由 QmlApp 重建依赖服务。
 Item {
     id: root
 
@@ -32,9 +30,7 @@ Item {
     }
 
     /// 把播放器的 path / fullscreen 回填到输入框。
-    ///
-    /// **不能在控件上直接绑 getValue**：那样用户改完路径点保存，
-    /// `save()` 之后 `loadConfig()` 会把字段刷回配置里的旧值。
+    /// 不能直接绑 getValue：否则用户改完点保存，loadConfig() 会把字段刷回旧值。
     function refreshPlayerFields() {
         playerField.text = String(root.getValue("player.path", ""))
         fullscreenShortcutField.value = String(
@@ -49,9 +45,8 @@ Item {
             root.fontOptions = [{ "name": "系统默认", "family": "",
                                   "builtin": false }]
 
-        // 保存过的字体文件被删了：下拉会退回「系统默认」（见 FontComboBox
-        // 的 indexOfFamily），但 cfg 里还留着旧族名 —— 不纠正的话界面显示
-        // 「系统默认」、点保存却把那个不存在的族名又写回去。
+        // 保存过的字体文件被删了：下拉退回「系统默认」，但 cfg 里还留着旧族名；
+        // 不纠正会导致界面显示系统默认、点保存又把不存在的族名写回去。
         var saved = String(root.getValue("ui.font_family", ""))
         if (saved !== "" && !root.hasFontFamily(saved))
             root.setValue("ui.font_family", "")
@@ -87,9 +82,7 @@ Item {
         flick.contentY = Math.max(0, Math.min(y, flick.contentHeight - flick.height))
     }
 
-    /// 滚动到指定控件（按 objectName）并短暂高亮 —— 详情页黄色警示
-    /// 「点击前往设置关闭」的落地动作：不止切到设置页，还要直接落到
-    /// 那个开关上，省得用户在一长串表单里自己找。
+    /// 滚动到指定控件（按 objectName）并短暂高亮，用于详情页「前往设置」的落地定位。
     function revealField(fieldId) {
         function find(item, depth) {
             if (depth > 12 || !item || !item.children)
@@ -108,35 +101,23 @@ Item {
         if (!w)
             return false
 
-        // **必须等到布局真正算完**。
-        //
-        // 本页平时被 StackLayout 藏着，点击浮条那一刻才把 visible 打开，
-        // 此时 `FormRow` 的 `width: parent.width` 之类绑定**还没重新求值**
-        // —— 立刻读 w.width 拿到的是「按内容撑开的隐式宽度」，比表单宽
-        // 得多，框于是横跨整行、左边还溢出到页面外。
-        //
-        // `Qt.callLater` / `Timer(0)` 都**不保证布局已 polish**（它们只
-        // 表示"本帧事件循环稍后"），所以两层 callLater 也修不了。
-        //
-        // 可靠时机是**窗口真正渲染完一帧**：把测量工作挂到 window 的
-        // `afterRendering` 上（渲染后几何必定已定），触发一次就断开关联。
-        // 这是"等布局稳定"最硬的保证，不依赖任何时序猜测。
+        // 必须等窗口渲染完一帧再测量：本页刚从 StackLayout 显示时 FormRow 宽度绑定尚未重算，
+        // callLater/Timer(0) 不保证布局已 polish，故挂 window.afterRendering（无窗口时退回定时器）。
         root._pendingReveal = w
         var win = root.Window.window
         if (win) {
             win.afterRendering.connect(root._onAfterRendering)
-            // 主动请求一帧：窗口若空闲（无动画）不会自己重绘，
-            // 不请求的话 afterRendering 可能永远不来
+            // 窗口空闲时不会自己重绘，主动请求一帧，否则 afterRendering 可能不来
             win.requestUpdate()
         } else {
-            // 极端情况（页面被单独加载、没有所属窗口）：退回定时器兜底
+            // 无窗口（单独加载本文件）时退回定时器兜底
             revealTimer.target = w
             revealTimer.restart()
         }
         return true
     }
 
-    /// revealField 待定位的目标控件（等下一帧渲染完成后消费，见上）
+    /// revealField 待定位的目标控件（等下一帧渲染完成后消费）
     property var _pendingReveal: null
 
     function _onAfterRendering() {
@@ -149,7 +130,7 @@ Item {
             root._revealTo(w)
     }
 
-    /// 无窗口时的兜底定时器（正常路径不走这里）
+    /// 无窗口时的兜底定时器
     Timer {
         id: revealTimer
         interval: 0
@@ -161,10 +142,7 @@ Item {
         }
     }
 
-    /// revealField 的后半段：在布局稳定后滚动到目标。
-    ///
-    /// 调用控件自带的 `flash()`（见 CheckBoxLine.qml）—— 高亮矩形
-    /// 锚在轨道与文字上，天然贴合本体，外部不需要知道任何尺寸。
+    /// 布局稳定后滚动到目标并高亮：优先调控件自带的 flash()，否则用 revealBox.flashAt()。
     function _revealTo(w) {
         var pos = w.mapToItem(flick.contentItem, 0, 0)
         scrollTo(pos.y - 16)          // 上方留一点呼吸位
@@ -204,13 +182,11 @@ Item {
         } else if (tn.indexOf("CheckBoxLine") >= 0) {
             w.checked = (value === true || value === "true")
         } else if (tn.indexOf("FontComboBox") >= 0) {
-            // 字体下拉：family 为空串 = 系统默认。
-            // **只改 cfg**，让它经绑定传给 currentFamily —— 直接给
-            // currentFamily 赋值会断开 `currentFamily: root.getValue(...)`
-            // 的绑定，之后上传 / 重新读配置都再也同步不上。
+            // 字体下拉只改 cfg 经绑定传给 currentFamily；直接赋值会断开绑定，
+            // 之后上传字体或重读配置都同步不上。
             root.setValue("ui.font_family", String(value))
         } else if (tn.indexOf("ShortcutRecorder") >= 0) {
-            // 录制组件没有 text 属性，写 value（诊断脚本用它模拟"手打"）
+            // 录制组件没有 text 属性，写 value（诊断脚本模拟"手打"）
             w.value = String(value)
         } else {
             w.text = String(value)
@@ -218,11 +194,10 @@ Item {
         return true
     }
 
-    // 当前主题色 / 模式（用于界面区块的即时切换）
+    /// 写入一个配置项到内存缓存（替换对象以触发 cfgChanged）。
     function setValue(key, value) {
-        // **必须换一个新对象**：把同一个对象引用赋回 var 属性时，
-        // QML 认为值没变、不发 cfgChanged —— 绑定了 `root.cfg` 的
-        // fontCombo.currentFamily 就不会跟着更新（上传完字体选不中新项）。
+        // 必须换新对象：同一引用赋回 var 属性时 QML 认为值没变、不发 cfgChanged，
+        // 绑定了 root.cfg 的控件（如字体下拉）不会更新。
         const copy = {}
         for (let k in root.cfg)
             copy[k] = root.cfg[k]
@@ -250,9 +225,7 @@ Item {
         return isNaN(v) ? fallback : v
     }
 
-    /// 只保存**一个键**（点选即生效的开关用）。
-    ///
-    /// 这里只提交当前这一项，其余保持原样。
+    /// 只保存一个键（点选即生效的开关用），不调 loadConfig() 以免清掉别处未保存的编辑。
     function saveOne(key, value) {
         if (typeof settingsBridge === "undefined" || !settingsBridge) {
             root.statusMessage("设置桥接不可用")
@@ -261,9 +234,8 @@ Item {
         var v = {}
         v[key] = value
         var ok = settingsBridge.saveAll(v)
-        // **不调 loadConfig()**：那会把所有输入框重置成库里的值，
-        // 用户正在别处编辑的内容会被清掉。cfg 缓存由调用方的
-        // `setValue()` 负责更新（它才是 QML 里改 var 属性的正确姿势）。
+        // 不调 loadConfig()：会把所有输入框重置成库里的值，清掉别处未保存的编辑；
+        // cfg 缓存由调用方 setValue() 更新。
         if (ok)
             root.statusMessage("已保存")
         else
@@ -282,13 +254,8 @@ Item {
         return null
     }
 
-    /// 删除用户上传的字体（由删除确认小窗回调）。
-    ///
-    /// 两种"正在用"要分开处理：
-    ///   ① 只是**界面上选中了**（还没保存）→ 把内存里的选择退回系统默认；
-    ///   ② **已经保存并在用** → 立刻把 `ui.font_family` 写空并应用系统默认。
-    /// 不做 ② 的话，文件已经删了、界面还在显示那个字体，直到下次保存 /
-    /// 重启才会变，用户会以为没删干净。
+    /// 删除用户上传的字体。
+    /// 界面上选中但未保存 → 选择退回系统默认；已保存并在用 → 立刻写空 ui.font_family 并应用默认。
     function deleteFont(fontId) {
         if (typeof fontBridge === "undefined" || !fontBridge) {
             root.statusMessage("字体服务不可用")
@@ -325,8 +292,7 @@ Item {
                 root.statusMessage("已删除字体「" + name
                                    + "」，当前字体恢复为系统默认")
             } else {
-                // 用户还选了别的字体但没保存：已保存/正在用的那份恢复
-                // 系统默认，界面上的待保存选择保持不动。
+                // 用户还选了别的字体未保存：只恢复已保存那份，界面选择不动。
                 root.statusMessage("已删除字体「" + name
                                    + "」，已保存的字体恢复为系统默认")
             }
@@ -412,6 +378,9 @@ Item {
             root.statusMessage("设置桥接不可用")
             return false
         }
+        // NumberStepper 只在失焦时把输入框文本提交到 value；直接点「保存」不会让它失焦，
+        // 须先把焦点收走，否则刚输入的 0.935 会被存成旧值 0.93。
+        root.forceActiveFocus()
         var ok = settingsBridge.saveAll(root.collect())
         root.statusMessage(ok ? "配置已保存" : "配置保存失败（详见日志）")
         if (ok)
@@ -451,9 +420,8 @@ Item {
         root.detecting = false
         if (ok) {
             usernameField.text = username
-            // 解析成功即落盘：username 栏只读、不参与 collect()，这是它唯一的写入路径。
-            // 顺带存 Token，避免出现「username 有值、Token 为空」；
-            // 一次 saveAll 批量提交，不误存别处正在编辑的字段。
+            // 解析成功即落盘：username 栏只读、不参与 collect()，这是它唯一的写入路径；
+            // 顺带存 Token（避免 username 有值、Token 为空），一次 saveAll 不误存别处编辑。
             if (typeof settingsBridge !== "undefined" && settingsBridge) {
                 settingsBridge.saveAll({
                     "bangumi.token": root._pendingToken,
@@ -515,8 +483,7 @@ Item {
         }
 
         // 点击空白处让输入框交出焦点（QML 点击空白不会自动移走焦点）。
-        // 三条缺一不可：须是 Flickable 直接子项（空白 press 被它独占）；
-        // height 取 contentHeight 且 z:-1 压在表单之下；先清焦点再 accepted=false 交还拖拽。
+        // 须是 Flickable 直接子项、height 取 contentHeight 且 z:-1、先清焦点再 accepted=false 交还拖拽。
         MouseArea {
             width: flick.width
             height: flick.contentHeight
@@ -1621,7 +1588,6 @@ Item {
 
 
     // ==================== 底部操作栏（固定，不随滚动）====================
-    //
     // 只让按钮自身成为浮层，不铺整条全宽实色背景。
     Row {
         id: actionBar
