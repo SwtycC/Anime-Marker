@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>Anime Marker 使用帮助</title>
 <!-- 浏览器标签页图标：优先用 SVG（Chrome / Edge / Firefox 都支持），
-     再用打包的 ico 兜底。两者都在 resources/ 下，打包时一起分发。 -->
+     再用 ico 兜底。 -->
 <link rel="icon" type="image/svg+xml" href="icons/logo.svg">
 <link rel="alternate icon" type="image/x-icon" href="app.ico">
 <!--
@@ -19,11 +19,94 @@
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; padding: 40px 20px 64px;
+    margin: 0; padding: 0 20px 64px;
     background: var(--bg); color: var(--text);
     font: 15px/1.7 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
   }
-  main { max-width: 760px; margin: 0 auto; }
+  main { max-width: 760px; margin: 0 auto; padding-top: 36px; }
+  html { scroll-behavior: smooth; }
+  h2, h3 { scroll-margin-top: 18px; }
+
+  /* ---- 左侧折叠式目录栏（自动从 h2 / h3 生成）---- */
+  :root { --toc-w: 252px; }
+  .toc-toggle {
+    position: fixed; top: 14px; left: 14px; z-index: 45;
+    display: none; align-items: center; gap: 6px;
+    padding: 6px 12px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--card);
+    color: var(--text2); font-size: 13px; cursor: pointer;
+    box-shadow: 0 2px 10px rgba(20, 24, 34, .08);
+  }
+  .toc-toggle:hover { color: var(--text); border-color: var(--accent); }
+  .toc {
+    position: fixed; top: 0; left: 0; bottom: 0; z-index: 40;
+    width: var(--toc-w);
+    display: flex; flex-direction: column;
+    background: var(--card); border-right: 1px solid var(--border);
+    transition: transform .22s ease;
+  }
+  .toc-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 12px 10px 18px; border-bottom: 1px solid var(--border);
+  }
+  .toc-title { font-size: 12px; font-weight: 700; letter-spacing: .08em; color: var(--text3); }
+  .toc-close {
+    border: 0; background: transparent; color: var(--text3);
+    width: 26px; height: 26px; border-radius: 6px; cursor: pointer;
+    font-size: 16px; line-height: 1; display: inline-flex;
+    align-items: center; justify-content: center;
+  }
+  .toc-close:hover { background: var(--bg); color: var(--text); }
+  .toc-tree { flex: 1; overflow-y: auto; padding: 10px 8px 28px; }
+  .toc-item { margin: 1px 0; }
+  .toc-row { display: flex; align-items: center; }
+  .toc-link {
+    flex: 1; min-width: 0; display: block;
+    padding: 6px 10px; border-radius: 7px;
+    font-size: 13.5px; line-height: 1.45; color: var(--text2);
+    text-decoration: none; transition: background .15s, color .15s;
+  }
+  .toc-link:hover { background: #FFF0F5; color: var(--text); }
+  .toc-link.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .toc-caret {
+    flex: 0 0 auto; width: 22px; height: 22px; margin-right: 2px;
+    border: 0; background: transparent; border-radius: 5px;
+    color: var(--text3); font-size: 10px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: transform .15s, background .15s;
+  }
+  .toc-caret:hover { background: var(--bg); color: var(--text); }
+  .toc-item.open > .toc-row .toc-caret { transform: rotate(90deg); }
+  .toc-sub {
+    display: none;
+    margin: 2px 0 4px 14px; padding-left: 6px;
+    border-left: 1px solid var(--border);
+  }
+  .toc-item.open > .toc-sub { display: block; }
+  .toc-link.h3 { font-size: 12.5px; padding: 4px 10px; color: var(--text3); }
+  .toc-link.h3.active { background: #FFF0F5; color: var(--accent); }
+  .toc-mask {
+    position: fixed; inset: 0; z-index: 35;
+    background: rgba(20, 24, 34, .3);
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+  }
+
+  /* 宽屏：目录常驻左侧，可收起；正文让出左侧宽度 */
+  @media (min-width: 1080px) {
+    body { padding-left: calc(var(--toc-w) + 24px); transition: padding-left .22s ease; }
+    body.toc-collapsed { padding-left: 24px; }
+    body.toc-collapsed .toc { transform: translateX(-100%); }
+    body.toc-collapsed .toc-toggle { display: inline-flex; }
+  }
+  /* 窄屏：目录变成抽屉，由左上角按钮开合 */
+  @media (max-width: 1079px) {
+    main { padding-top: 58px; }
+    .toc { transform: translateX(-100%); box-shadow: 0 10px 34px rgba(20, 24, 34, .22); }
+    body.toc-open .toc { transform: translateX(0); }
+    body.toc-open .toc-mask { opacity: 1; pointer-events: auto; }
+    .toc-toggle { display: inline-flex; }
+  }
+  @media print { .toc, .toc-toggle, .toc-mask { display: none !important; } }
   h1 { font-size: 26px; margin: 0 0 4px; text-align: center; }
   .sub { color: var(--text3); font-size: 13px; margin: 0 0 32px; }
   h2 {
@@ -59,6 +142,15 @@
 </style>
 </head>
 <body>
+<button class="toc-toggle" id="tocToggle" type="button" aria-controls="toc" aria-expanded="true">☰ 目录</button>
+<aside class="toc" id="toc" aria-label="目录">
+  <div class="toc-head">
+    <span class="toc-title">目录</span>
+    <button class="toc-close" id="tocClose" type="button" title="收起目录" aria-label="收起目录">‹</button>
+  </div>
+  <nav class="toc-tree" id="tocTree"></nav>
+</aside>
+<div class="toc-mask" id="tocMask"></div>
 <main>
 
   <img class="logo" src="icons/logo.svg" alt="Anime Marker 标志">
@@ -95,6 +187,8 @@
           <br>· <b>修改用户收藏</b>（<code>write:collection</code>）—— 标记看过、修改收藏状态、自动完结。</li>
       <li>少勾「获取用户收藏」拉不到列表；少勾「修改用户收藏」标记看过、改收藏状态会返回 403。</li>
       <li>填写后会校验一次；通过后收藏列表、动态页才会开始工作。</li>
+      <li>「设置 → Bangumi」顶部还有总开关 <b>「启用 Bangumi」</b>：关掉后不再发起任何
+          Bangumi 请求（匹配、封面、在看、上传等），本地记录与已有缓存照常可用。</li>
     </ul>
 
     <h3>2. 媒体库根目录</h3>
@@ -152,7 +246,7 @@
       <li>改显示名或删除：展开字体下拉，在对应条目上点「设置」/「删除」。</li>
     </ol>
     <p class="note">也可以直接把字体文件放进字体目录，重新打开软件后会出现在下拉菜单里：<br>
-      <code>%APPDATA%\AnimeMarker\fonts</code>（安装版）。<br>
+      <code>程序目录\data\fonts</code>（与 <code>AnimeMarker.exe</code> 同级的 <code>data</code> 文件夹）。<br>
       同目录下的 <code>fonts.json</code> 只记录显示名，删掉字体文件不会自动清掉里面的条目。</p>
     <p class="note">删除了正在使用的字体后，配置里记录的族名会失效，程序会<b>回退到系统默认字体</b>，
       不会因此起不来。想换字体时建议先在下拉里切回「系统默认」，再删除旧文件。</p>
@@ -162,11 +256,14 @@
     <h2>看完自动标记</h2>
     <p>播放到一定进度就自动把那一集标成看过，并同步到 Bangumi。</p>
     <ul>
-      <li><b>判定阈值</b>默认为 93%（「触发阈值」）—— 看到 93% 就算看完。
-          片尾曲比较长的番可以调小一点。</li>
+      <li><b>判定阈值</b>默认为 93%（「触发阈值」）—— 看到 93% 就算看完，可调范围
+          0~100%、步进 1%。片尾曲比较长的番可以调小一点。</li>
+      <li><b>「达到阈值后」</b>（默认关闭）：开启后进度到阈值会依次
+          <b>标记看过 → 关闭 PotPlayer → 把本软件提到最前</b>；
+          重看已经看过的集也会生效（已标过的集不会重复标记）。</li>
       <li><b>顺序是「先本地、后远端」</b>：本地观看记录先落袋，再在后台
-          POST 到 Bangumi。同步失败只提示，不会把本地记录也丢掉 ——
-          事后可以用「动态」页的「上传」补传。</li>
+         POST 到 Bangumi。同步失败只提示，不会把本地记录也丢掉 ——
+         事后可以用「动态」页的「上传」补传。</li>
       <li><b>「看完立即同步」</b>关掉后只写本地，什么时候上传由你自己决定。</li>
       <li><b>「自动完结」</b>：一部动漫的每一集都看完后，自动把它整条标成 「看过」。</li>
     </ul>
@@ -195,12 +292,11 @@
 
   <section>
     <h2>数据、备份与迁移</h2>
-    <p>所有用户数据都放在一个目录里，位置取决于运行方式：</p>
-    <table>
-      <tr><th>运行方式</th><th>用户数据目录</th></tr>
-      <tr><td>安装版 / 打包版</td><td><code>%APPDATA%\AnimeMarker\</code></td></tr>
-      <tr><td>源码运行</td><td>项目根目录下的 <code>data\</code>（配置文件在项目根的 <code>config.ini</code>）</td></tr>
-    </table>
+    <p>所有用户数据都放在程序目录下的 <code>data\</code> 文件夹里
+      （与 <code>AnimeMarker.exe</code> 同级）。</p>
+    <p class="note">用户数据放在程序目录里，所以<b>不要把程序装到
+      <code>Program Files</code> 等受保护目录</b>（写入会被系统拒绝）；
+      整个程序文件夹拷走即完成备份。</p>
 
     <h3>目录里是什么</h3>
     <table>
@@ -216,11 +312,12 @@
 
     <h3>备份、迁移与重置</h3>
     <ul>
-      <li><b>备份</b>：先关闭程序，把整个用户数据目录复制到别处即可。</li>
-      <li><b>迁移到新电脑</b>：装好程序后，把备份目录放回同一位置。</li>
-      <li><b>彻底重置</b>：关闭程序后删除整个用户数据目录 ——
+      <li><b>备份</b>：先关闭程序，把 <code>data\</code> 目录（或整个程序文件夹）复制到别处即可。</li>
+      <li><b>迁移到新电脑</b>：装好程序后，把备份的 <code>data\</code> 放回新安装目录的
+          <code>AnimeMarker.exe</code> 同级位置。</li>
+      <li><b>彻底重置</b>：关闭程序后删除整个 <code>data\</code> 目录 ——
           <b>媒体库、观看进度、Token 都会丢失</b>，请先备份。</li>
-      <li>升级或重装程序本身<b>不会</b>动这个目录，数据会保留。</li>
+      <li>升级或重装程序本身<b>不会</b>动 <code>data\</code>，数据会保留。</li>
     </ul>
     <p class="note"><code>config.ini</code> 里的 Token 使用 <b>Windows DPAPI 加密</b>保存，
       密钥由 Windows 按当前登录用户托管，程序本身不保存密钥。<br>
@@ -242,12 +339,27 @@
   </section>
 
   <section>
+    <h2>重复打开</h2>
+    <p>软件已经在运行时再次双击图标：默认<b>把已有窗口切回最前</b>，不会启动第二份。</p>
+    <ul>
+      <li>「设置 → 界面 → 重复打开」可改为<b>允许双开</b>：再启动一份完整实例，两个窗口独立运行。</li>
+      <li>双开时两份实例共用同一个数据库，RSS 轮询、播放监控与自动上传也会各跑一份，非必要不建议同时开。</li>
+      <li>修改后点「保存」，下一次重复打开时立即生效，不需要重启。</li>
+    </ul>
+  </section>
+
+  <section>
     <h2>更新与隐私</h2>
     <h3>检查更新</h3>
     <ul>
       <li><b>自动</b>：每天第一次启动时静默检查一次。有新版本时只在「更多」菜单里点亮一个小红点，
           不弹窗、不打断使用。</li>
-      <li><b>手动</b>：「更多 → 检查更新」。有新版会直接打开发布页；已是最新会在状态栏给一句提示。</li>
+      <li><b>手动</b>：「更多 → 检查更新」。有新版会打开更新小窗，可直接点
+          <b>「下载并安装」</b>；已是最新会在状态栏给一句提示。</li>
+      <li>下载完成后点<b>「立即安装并重启」</b>：安装包会静默安装回当前程序所在目录，
+          本程序自动退出并由安装器重新拉起新版本，<code>data\</code> 里的数据不受影响。
+          也可点「打开发布页」手动下载。</li>
+      <li>安装包会校验 SHA-256 与版本号，校验不通过会放弃安装；下载中可随时取消。</li>
       <li>当前版本号在「更多 → 关于」里；本帮助页也随程序版本一起发布。</li>
     </ul>
 
@@ -256,7 +368,7 @@
       <li><code>api.bgm.tv</code>：搜索条目、同步收藏与进度、下载封面。</li>
       <li>你自己添加的 RSS 源。</li>
       <li>你填写的 qBittorrent Web UI 地址。</li>
-      <li>GitHub：检查更新、打开反馈页。</li>
+      <li>GitHub：检查更新、下载新版本安装包、打开反馈页。</li>
     </ul>
     <p class="note">程序不收集使用统计，也不会上传你的媒体库内容。记录只写在本机的 <code>anime.db</code>；
       离开本机的只有你主动同步到 Bangumi 的收藏与进度，以及上面这些请求本身。</p>
@@ -314,5 +426,193 @@
   </section>
 
 </main>
+<script>
+(function () {
+  var toc = document.getElementById('toc');
+  var tree = document.getElementById('tocTree');
+  var toggleBtn = document.getElementById('tocToggle');
+  var closeBtn = document.getElementById('tocClose');
+  var mask = document.getElementById('tocMask');
+  var headings = Array.prototype.slice.call(
+    document.querySelectorAll('main h2, main h3'));
+  if (!headings.length) return;
+
+  // 给 h2 / h3 生成稳定 id（已有则保留），并按 h2 分组
+  var n2 = 0, n3 = 0, groups = new Map(), h2List = [];
+  headings.forEach(function (h) {
+    if (h.tagName === 'H2') {
+      n2++; n3 = 0;
+      if (!h.id) h.id = 'sec-' + n2;
+      groups.set(h.id, []);
+      h2List.push(h);
+    } else {
+      n3++;
+      if (!h.id) h.id = 'sec-' + n2 + '-' + n3;
+      var parent = h2List[h2List.length - 1];
+      if (parent) groups.get(parent.id).push(h);
+    }
+  });
+
+  var mainLinks = new Map(), subLinks = new Map(), items = new Map();
+
+  function makeLink(h, cls) {
+    var a = document.createElement('a');
+    a.href = '#' + h.id;
+    a.className = 'toc-link' + (cls ? ' ' + cls : '');
+    a.textContent = h.textContent.trim();
+    return a;
+  }
+
+  h2List.forEach(function (h2) {
+    var kids = groups.get(h2.id);
+    var item = document.createElement('div');
+    item.className = 'toc-item open';   // 默认展开，可点箭头折叠
+    var row = document.createElement('div');
+    row.className = 'toc-row';
+    if (kids.length) {
+      var caret = document.createElement('button');
+      caret.type = 'button';
+      caret.className = 'toc-caret';
+      caret.textContent = '▶';
+      caret.title = '折叠 / 展开';
+      caret.setAttribute('aria-label', '折叠或展开该章节');
+      caret.addEventListener('click', function () {
+        item.classList.toggle('open');
+      });
+      row.appendChild(caret);
+    }
+    var a = makeLink(h2, '');
+    row.appendChild(a);
+    item.appendChild(row);
+    mainLinks.set(h2.id, a);
+
+    if (kids.length) {
+      var sub = document.createElement('div');
+      sub.className = 'toc-sub';
+      kids.forEach(function (h3) {
+        var s = makeLink(h3, 'h3');
+        sub.appendChild(s);
+        subLinks.set(h3.id, s);
+      });
+      item.appendChild(sub);
+    }
+    items.set(h2.id, item);
+    tree.appendChild(item);
+  });
+
+  // ---- 折叠 / 抽屉 ----
+  var WIDE = window.matchMedia('(min-width: 1080px)');
+  var STORE_KEY = 'amHelpTocCollapsed';
+  function isWide() { return WIDE.matches; }
+
+  function applyMode() {
+    document.body.classList.remove('toc-open');
+    if (isWide()) {
+      var collapsed = false;
+      try { collapsed = localStorage.getItem(STORE_KEY) === '1'; } catch (err) {}
+      document.body.classList.toggle('toc-collapsed', collapsed);
+      toggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    } else {
+      document.body.classList.remove('toc-collapsed');
+      toggleBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+  function openDrawer() {
+    document.body.classList.add('toc-open');
+    toggleBtn.setAttribute('aria-expanded', 'true');
+  }
+  function closeDrawer() {
+    document.body.classList.remove('toc-open');
+    toggleBtn.setAttribute('aria-expanded', 'false');
+  }
+  function collapseWide() {
+    document.body.classList.add('toc-collapsed');
+    try { localStorage.setItem(STORE_KEY, '1'); } catch (err) {}
+    toggleBtn.setAttribute('aria-expanded', 'false');
+  }
+  toggleBtn.addEventListener('click', function () {
+    if (isWide()) {
+      if (document.body.classList.contains('toc-collapsed')) {
+        document.body.classList.remove('toc-collapsed');
+        try { localStorage.setItem(STORE_KEY, '0'); } catch (err) {}
+        toggleBtn.setAttribute('aria-expanded', 'true');
+      } else {
+        collapseWide();
+      }
+    } else if (document.body.classList.contains('toc-open')) {
+      closeDrawer();
+    } else {
+      openDrawer();
+    }
+  });
+  closeBtn.addEventListener('click', function () {
+    if (isWide()) collapseWide();
+    else closeDrawer();
+  });
+  mask.addEventListener('click', closeDrawer);
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') closeDrawer();
+  });
+  // 窄屏点击目录链接后收起抽屉
+  tree.addEventListener('click', function (e) {
+    if (e.target.closest('a') && !isWide()) closeDrawer();
+  });
+  if (WIDE.addEventListener) WIDE.addEventListener('change', applyMode);
+  else if (WIDE.addListener) WIDE.addListener(applyMode);
+  applyMode();
+
+  // ---- 滚动高亮（scroll-spy）----
+  var lastActive = '';
+  function sync() {
+    var active = headings[0];
+    for (var i = 0; i < headings.length; i++) {
+      if (headings[i].getBoundingClientRect().top <= 72) active = headings[i];
+      else break;
+    }
+    // 滚到底部时强制选中最后一个标题（最后几节可能不够高，顶不到判定线）
+    if (window.innerHeight + window.scrollY >=
+        document.documentElement.scrollHeight - 2) {
+      active = headings[headings.length - 1];
+    }
+    var activeId = active.id;
+    if (activeId === lastActive) return;
+    lastActive = activeId;
+
+    var parentH2 = active.tagName === 'H2'
+      ? active : (h2List.find(function (h) {
+          return groups.get(h.id).indexOf(active) >= 0;
+        }) || active);
+
+    // 当前所在的 h3 自动展开所属章节，保证高亮项可见
+    var item = items.get(parentH2.id);
+    if (item && active.tagName === 'H3') item.classList.add('open');
+
+    mainLinks.forEach(function (a, id) {
+      a.classList.toggle('active', id === parentH2.id);
+    });
+    subLinks.forEach(function (a, id) {
+      a.classList.toggle('active', id === activeId);
+    });
+
+    var target = subLinks.get(activeId) || mainLinks.get(parentH2.id);
+    if (target) {
+      var tr = target.getBoundingClientRect(), vr = tree.getBoundingClientRect();
+      if (tr.top < vr.top + 6) tree.scrollTop -= vr.top + 6 - tr.top;
+      else if (tr.bottom > vr.bottom - 6) tree.scrollTop += tr.bottom - vr.bottom + 6;
+    }
+  }
+
+  var ticking = false;
+  function onScroll() {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; sync(); });
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onScroll);
+  window.addEventListener('hashchange', onScroll);
+  sync();
+})();
+</script>
 </body>
 </html>
