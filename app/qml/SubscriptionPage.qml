@@ -1,6 +1,10 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Layouts
+
+// rss / library / settingsBridge 是 Python 注入的上下文属性，静态检查看不到它们。
+// qmllint disable unqualified
 
 // 订阅页：RSS 订阅源管理与下载记录。
 // 顶部「添加订阅」展开内联表单；每条显示名称/地址/绑定条目/判新规则/下载统计/开关，
@@ -24,10 +28,10 @@ Item {
     /// 这类记录会永久卡在「下完了却扫不进库」，还会被 new_only 当成新集重复下发；
     /// 唯一自愈手段是用户重新绑定该订阅，故必须让他看得见。
     readonly property var unresolvedMap: {
-        var m = ({})
-        var list = (typeof rss !== "undefined" && rss)
-                   ? rss.unresolvedDownloads : []
-        for (var i = 0; i < list.length; ++i)
+        const m = ({})
+        const list = (typeof rss !== "undefined" && rss)
+                     ? rss.unresolvedDownloads : []
+        for (let i = 0; i < list.length; ++i)
             m[list[i].sourceId] = list[i].count
         return m
     }
@@ -39,12 +43,12 @@ Item {
     // 过滤后的可绑定条目（绑定弹窗列表用），口径同海报墙：标题/原名/中文名/系列名/别名。
     // 必须写成 property 而非函数：property 参与绑定追踪，搜索词变化时才会重算。
     readonly property var filteredLinkableSubjects: {
-        var q = root.bindQuery
+        const q = root.bindQuery
         if (q === "")
             return root.linkableSubjects
-        var out = []
-        for (var i = 0; i < root.linkableSubjects.length; i++) {
-            var s = root.linkableSubjects[i]
+        const out = []
+        for (let i = 0; i < root.linkableSubjects.length; i++) {
+            const s = root.linkableSubjects[i]
             if (root.subjectMatches(s, q))
                 out.push(s)
         }
@@ -196,6 +200,7 @@ Item {
                     model: root.sources
 
                     delegate: Rectangle {
+                        id: sourceCard
                         required property var modelData
 
                         readonly property bool editing: root.editingId === modelData.id
@@ -224,9 +229,9 @@ Item {
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: Math.min(implicitWidth, parent.width * 0.4)
-                                    text: modelData.name
-                                    color: modelData.enabled ? Theme.textPrimary
-                                                             : Theme.textTertiary
+                                    text: sourceCard.modelData.name
+                                    color: sourceCard.modelData.enabled
+                                           ? Theme.textPrimary : Theme.textTertiary
                                     font.pixelSize: Theme.fontMd
                                     font.weight: Font.DemiBold
                                     elide: Text.ElideRight
@@ -237,7 +242,7 @@ Item {
                                 Rectangle {
                                     id: bindChip
                                     anchors.verticalCenter: parent.verticalCenter
-                                    visible: modelData.subjectName !== ""
+                                    visible: sourceCard.modelData.subjectName !== ""
                                     width: bindLabel.implicitWidth + Theme.spacingMd
                                     height: 20
                                     radius: Theme.radiusSm
@@ -248,7 +253,7 @@ Item {
 
                                     /// 未绑定（localSubjectId=0）时不可点，避免将来改显示条件后点到无效 id。
                                     readonly property bool clickable:
-                                        (modelData.localSubjectId || 0) > 0
+                                        (sourceCard.modelData.localSubjectId || 0) > 0
                                     readonly property bool hovered:
                                         bindChipMouse.containsMouse && clickable
 
@@ -259,7 +264,7 @@ Item {
                                     Text {
                                         id: bindLabel
                                         anchors.centerIn: parent
-                                        text: "→ " + modelData.subjectName
+                                        text: "→ " + sourceCard.modelData.subjectName
                                         color: Theme.accent
                                         font.pixelSize: Theme.fontXs
                                         elide: Text.ElideRight
@@ -272,7 +277,7 @@ Item {
                                         enabled: bindChip.clickable
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: root.subjectClicked(
-                                            modelData.localSubjectId || 0)
+                                            sourceCard.modelData.localSubjectId || 0)
                                         // 不挂 ToolTip：底色加深 + 手型光标已足够表意。
                                     }
                                 }
@@ -292,11 +297,11 @@ Item {
                                 CheckBoxLine {
                                     id: enableBox
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: "启用"
-                                    checked: modelData.enabled
+                                    text: checked ? "启用" : "停用"
+                                    checked: sourceCard.modelData.enabled
                                     onToggled: function (v) {
                                         if (typeof rss !== "undefined" && rss)
-                                            rss.setEnabled(modelData.id, v)
+                                            rss.setEnabled(sourceCard.modelData.id, v)
                                     }
                                 }
                             }
@@ -304,7 +309,7 @@ Item {
                             // 第二行：地址
                             Text {
                                 width: parent.width
-                                text: modelData.url
+                                text: sourceCard.modelData.url
                                 color: Theme.textTertiary
                                 font.pixelSize: Theme.fontSm
                                 elide: Text.ElideMiddle
@@ -317,20 +322,21 @@ Item {
 
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: modelData.ruleLabel
+                                    text: sourceCard.modelData.ruleLabel
                                     color: Theme.textSecondary
                                     font.pixelSize: Theme.fontSm
                                 }
 
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    visible: modelData.downloadCount > 0
-                                    text: "下载 " + modelData.downloadCount
-                                          + "（完成 " + modelData.completedCount
-                                          + (modelData.failedCount > 0
-                                             ? " · 失败 " + modelData.failedCount : "")
+                                    visible: sourceCard.modelData.downloadCount > 0
+                                    text: "下载 " + sourceCard.modelData.downloadCount
+                                          + "（完成 " + sourceCard.modelData.completedCount
+                                          + (sourceCard.modelData.failedCount > 0
+                                             ? " · 失败 " + sourceCard.modelData.failedCount
+                                             : "")
                                           + "）"
-                                    color: modelData.failedCount > 0
+                                    color: sourceCard.modelData.failedCount > 0
                                            ? Theme.dangerColor : Theme.textTertiary
                                     font.pixelSize: Theme.fontSm
                                 }
@@ -338,8 +344,8 @@ Item {
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: parent.width - x
-                                    visible: modelData.lastError !== ""
-                                    text: "⚠ " + modelData.lastError
+                                    visible: sourceCard.modelData.lastError !== ""
+                                    text: "⚠ " + sourceCard.modelData.lastError
                                     color: Theme.dangerColor
                                     font.pixelSize: Theme.fontSm
                                     elide: Text.ElideRight
@@ -351,8 +357,9 @@ Item {
                             // 用被动文字不弹窗（它来自后台轮询）；绑定一变后端会自动补扫。
                             Text {
                                 width: parent.width
-                                visible: root.unresolvedCount(modelData.id) > 0
-                                text: "⚠ 有 " + root.unresolvedCount(modelData.id)
+                                visible: root.unresolvedCount(sourceCard.modelData.id) > 0
+                                text: "⚠ 有 "
+                                      + root.unresolvedCount(sourceCard.modelData.id)
                                       + " 条下载记录找不到对应条目"
                                       + "（本订阅的绑定条目可能已被删除）——"
                                       + " 请点「绑定」重新绑定"
@@ -370,14 +377,14 @@ Item {
                                 AppButton {
                                     objectName: "subDownloaderBtn"
                                     text: "下载器"
-                                    onClicked: downloaderDialog.open(modelData)
+                                    onClicked: downloaderDialog.open(sourceCard.modelData)
                                 }
 
                                 AppButton {
-                                    text: modelData.subjectName !== ""
+                                    text: sourceCard.modelData.subjectName !== ""
                                           ? "改绑定" : "绑定条目"
                                     onClicked: {
-                                        root.bindingId = modelData.id
+                                        root.bindingId = sourceCard.modelData.id
                                         // 清掉上次的搜索词与新建栏内容，避免旧关键词/旧回显残留。
                                         root.bindQuery = ""
                                         bindSearch.text = ""
@@ -390,25 +397,25 @@ Item {
                                 // 「编辑 / 取消」同一颗按钮：编辑中时文案变「取消」。
                                 AppButton {
                                     objectName: "subEditBtn"
-                                    text: parent.parent.editing ? "取消" : "编辑"
+                                    text: sourceCard.editing ? "取消" : "编辑"
                                     onClicked: {
-                                        if (parent.parent.editing) {
+                                        if (sourceCard.editing) {
                                             root.editingId = 0
                                             return
                                         }
-                                        root.editingId = modelData.id
+                                        root.editingId = sourceCard.modelData.id
                                         // 不要收掉「添加」表单：两者是独立面板，同时打开没问题。
                                         // 用 setValues 预填：表单已抽成组件，外部只能通过其方法填值。
-                                        editForm.setValues(modelData.name,
-                                                           modelData.url,
-                                                           modelData.rule)
+                                        editForm.setValues(sourceCard.modelData.name,
+                                                           sourceCard.modelData.url,
+                                                           sourceCard.modelData.rule)
                                     }
                                 }
 
                                 AppButton {
                                     text: "删除"
                                     variant: "normal"
-                                    onClicked: root.confirmDelete(modelData)
+                                    onClicked: root.confirmDelete(sourceCard.modelData)
                                 }
                             }
 
@@ -416,10 +423,10 @@ Item {
                             SubscriptionForm {
                                 id: editForm
                                 width: parent.width
-                                visible: parent.parent.editing
+                                visible: sourceCard.editing
                                 title: "编辑订阅"
                                 onSubmitted: function (name, url, rule) {
-                                    root.saveForm(modelData.id, name, url, rule)
+                                    root.saveForm(sourceCard.modelData.id, name, url, rule)
                                 }
                                 onCancelled: {
                                     root.editingId = 0
@@ -490,13 +497,14 @@ Item {
                     model: root.downloads
 
                     delegate: Rectangle {
+                        id: downloadRow
                         required property var modelData
 
                         width: parent.width
                         // 高度 = 基础行 + 进度条行 + 失败原因行（两者可能同时出现）。
                         height: 36
-                                + (modelData.progress >= 0 ? 20 : 0)
-                                + (modelData.lastError !== "" ? 20 : 0)
+                                + (downloadRow.modelData.progress >= 0 ? 20 : 0)
+                                + (downloadRow.modelData.lastError !== "" ? 20 : 0)
                         color: "transparent"
 
                         Row {
@@ -506,7 +514,7 @@ Item {
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: 60
-                                text: "EP" + root.fmtIndex(modelData.epIndex)
+                                text: "EP" + root.fmtIndex(downloadRow.modelData.epIndex)
                                 color: Theme.accent
                                 font.pixelSize: Theme.fontSm
                             }
@@ -520,7 +528,7 @@ Item {
 
                                 Text {
                                     width: parent.width
-                                    text: modelData.torrentTitle
+                                    text: downloadRow.modelData.torrentTitle
                                     color: Theme.textPrimary
                                     font.pixelSize: Theme.fontSm
                                     elide: Text.ElideRight
@@ -531,7 +539,7 @@ Item {
                                 Row {
                                     width: parent.width
                                     spacing: Theme.spacingXs
-                                    visible: modelData.progress >= 0
+                                    visible: downloadRow.modelData.progress >= 0
 
                                     Rectangle {
                                         anchors.verticalCenter: parent.verticalCenter
@@ -544,10 +552,11 @@ Item {
                                         Rectangle {
                                             width: Math.round(parent.width
                                                    * Math.max(0, Math.min(
-                                                         1, modelData.progress)))
+                                                         1,
+                                                         downloadRow.modelData.progress)))
                                             height: parent.height
                                             radius: height / 2
-                                            color: modelData.progress >= 1
+                                            color: downloadRow.modelData.progress >= 1
                                                    ? Theme.successColor
                                                    : Theme.accent
                                             Behavior on width {
@@ -561,7 +570,8 @@ Item {
                                     Text {
                                         id: pctText
                                         anchors.verticalCenter: parent.verticalCenter
-                                        text: Math.round(modelData.progress * 100)
+                                        text: Math.round(
+                                                  downloadRow.modelData.progress * 100)
                                               + "%"
                                         color: Theme.textTertiary
                                         font.pixelSize: Theme.fontXs
@@ -571,8 +581,8 @@ Item {
                                 // 失败原因直接显示在记录上，不必翻日志。
                                 Text {
                                     width: parent.width
-                                    visible: modelData.lastError !== ""
-                                    text: "⚠ " + modelData.lastError
+                                    visible: downloadRow.modelData.lastError !== ""
+                                    text: "⚠ " + downloadRow.modelData.lastError
                                     color: Theme.dangerColor
                                     font.pixelSize: Theme.fontXs
                                     elide: Text.ElideRight
@@ -587,10 +597,10 @@ Item {
 
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: modelData.stateLabel !== ""
-                                          ? modelData.stateLabel
-                                          : modelData.statusLabel
-                                    color: modelData.status === "failed"
+                                    text: downloadRow.modelData.stateLabel !== ""
+                                          ? downloadRow.modelData.stateLabel
+                                          : downloadRow.modelData.statusLabel
+                                    color: downloadRow.modelData.status === "failed"
                                            ? Theme.dangerColor : Theme.textTertiary
                                     font.pixelSize: Theme.fontSm
                                 }
@@ -598,11 +608,11 @@ Item {
                                 // 「下发」只对待确认记录显示：已下发的再点只会重复添加同一种子。
                                 AppButton {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    visible: modelData.canPush
+                                    visible: downloadRow.modelData.canPush
                                     text: "下发"
                                     onClicked: {
                                         if (typeof rss !== "undefined" && rss)
-                                            rss.requestPush(modelData.id)
+                                            rss.requestPush(downloadRow.modelData.id)
                                     }
                                 }
                             }
@@ -701,6 +711,7 @@ Item {
                         model: root.filteredLinkableSubjects
 
                         delegate: Rectangle {
+                            id: bindRow
                             required property var modelData
 
                             width: bindList.width
@@ -713,7 +724,7 @@ Item {
                                 anchors.left: parent.left
                                 anchors.leftMargin: Theme.spacingSm
                                 width: parent.width - Theme.spacingLg
-                                text: modelData.title
+                                text: bindRow.modelData.title
                                 color: Theme.textPrimary
                                 font.pixelSize: Theme.fontSm
                                 elide: Text.ElideRight
@@ -726,7 +737,8 @@ Item {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (typeof rss !== "undefined" && rss)
-                                        rss.linkSubject(root.bindingId, modelData.id)
+                                        rss.linkSubject(root.bindingId,
+                                                        bindRow.modelData.id)
                                     bindDialog.close()
                                 }
                             }
@@ -933,7 +945,7 @@ Item {
     }
 
     function currentBindingName() {
-        for (var i = 0; i < root.sources.length; i++) {
+        for (let i = 0; i < root.sources.length; i++) {
             if (root.sources[i].id === root.bindingId)
                 return root.sources[i].subjectName
         }
@@ -942,7 +954,7 @@ Item {
 
     /// 按 id 取订阅源（新建条目时用它抓名称）。
     function sourceById(id) {
-        for (var i = 0; i < root.sources.length; i++) {
+        for (let i = 0; i < root.sources.length; i++) {
             if (root.sources[i].id === id)
                 return root.sources[i]
         }
