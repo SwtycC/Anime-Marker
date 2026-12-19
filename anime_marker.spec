@@ -91,6 +91,7 @@ a = Analysis(
         ('app/qml', 'qml'),
         # 许可证索引与全文。PySide6 是 LGPL-3.0，分发二进制必须随附。
         ('LICENSE', '.'),
+        ('LICENSE.zh-CN.txt', '.'),
         ('THIRD_PARTY_LICENSES.md', '.'),
         ('licenses', 'licenses'),
         # 注：界面已全量迁移到 QML，不再需要样式表资源。

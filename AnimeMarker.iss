@@ -37,9 +37,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ;SetupArchitecture=x64
 MinVersion=10.0
 DisableProgramGroupPage=yes
-; 用纯 ASCII 的 LICENSE；THIRD_PARTY_LICENSES.md 是 UTF-8 无 BOM + 中文，
-; Inno 会按 ANSI 读成乱码。
-LicenseFile=LICENSE
+; 许可页用中文译文（UTF-8 带 BOM，否则 Inno 按 ANSI 读成乱码）；
+; 英文原文 LICENSE 随包放在安装目录（见 [Files]）。
+LicenseFile=LICENSE.zh-CN.txt
 PrivilegesRequired=lowest
 OutputDir=Output
 OutputBaseFilename=AnimeMarker-Setup-{#MyAppVersion}
@@ -64,6 +64,7 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "dist\AnimeMarker\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "dist\AnimeMarker\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 
