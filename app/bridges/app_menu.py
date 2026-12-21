@@ -1,20 +1,10 @@
 """状态栏「更多」菜单的桥接层。
 
 负责落到 Python 或系统那头的动作（打开目录/链接、检查更新）；「关于」小窗纯 QML。
-单独成类而非塞进 SettingsBridge：这些动作与配置无关，唯一的「状态」是检查更新结果。
-
-检查更新的两条路径反馈口径不同（见 checkUpdate / startInitialCheck）：
-  自动（每天第一次开软件后延迟一次）：只有查到新版才点亮菜单小红点，不弹窗、不动状态栏；
-    同一天再开不重复请求（见 update_check.auto_check_due）。
-  手动（用户点了）：任何时候都能查，且必须有回应。
-
-小红点一旦亮起就跨进程亮着：查到的版本号落在 config，开软件时直接还原
-（load_known_newer）—— 否则「今天已查过」会把红点一起弄丢。
-
-**应用内更新**（仅打包版且发布资产里带 `AnimeMarker-Setup-*.exe`）：
-手动查到新版 → 发 `updatePrompt` 让 QML 打开更新小窗 → 下载（后台线程，
-可取消）→ SHA-256 校验 → 启动 Inno 静默安装并退出，由安装器重新拉起。
-资产缺失或开发态仍回退到"打开发布页"。
+检查更新：自动那次只点小红点、不弹窗；手动先开更新小窗再查询，结果回填小窗
+（updateCheckState），同一天不重复自动请求（见 update_check.auto_check_due）。
+小红点跨进程亮着：版本号落盘、开软件直接还原（load_known_newer），否则「今天已查过」会弄丢红点。
+应用内更新：查到新版后小窗下载 → SHA-256 校验 → Inno 静默安装并重启；无安装包资产时只提供「打开发布页」。
 """
 
 from __future__ import annotations
@@ -115,8 +105,11 @@ class AppMenuBridge(QObject):
     hasUpdateChanged = Signal()
     latestTagChanged = Signal()
     checkingChanged = Signal()
-    #: 手动检查到有新版、且可应用内更新 → 打开更新小窗（参数为远端版本号）
+    #: 手动检查到有新版 → 打开更新小窗并带上远端版本号
     updatePrompt = Signal(str)
+    #: 手动检查的阶段（checking / latest / available / available_external /
+    #: no_release / failed）或错误信息变了
+    updateCheckChanged = Signal()
     updateStateChanged = Signal()
     updateProgressChanged = Signal()
     #: 给状态栏的一句话（检查更新的手动结果）
@@ -142,6 +135,11 @@ class AppMenuBridge(QObject):
         self._pending_manual = False
         # 启动时那次静默检查的定时器（只在界面加载后由 startInitialCheck 启动）
         self._initial_timer: QTimer | None = None
+        # ---- 手动检查更新的阶段（更新小窗在查询前就打开，靠它展示结果）----
+        #: "idle" | "checking" | "latest" | "available" | "available_external"
+        #: | "no_release" | "failed"
+        self._check_state = "idle"
+        self._check_error = ""
         # ---- 应用内更新状态（QML 更新小窗绑定）----
         self._pending_info: UpdateInfo | None = None
         self._installer_path: Path | None = None
@@ -188,6 +186,16 @@ class AppMenuBridge(QObject):
     def updateError(self) -> str:
         """下载或启动安装失败的原因（空串 = 没有错误）。"""
         return self._update_error
+
+    @Property(str, notify=updateCheckChanged)
+    def updateCheckState(self) -> str:
+        """手动检查更新所处的阶段（见 __init__ 的取值说明）。"""
+        return self._check_state
+
+    @Property(str, notify=updateCheckChanged)
+    def updateCheckError(self) -> str:
+        """检查更新失败的原因（空串 = 没有错误）。"""
+        return self._check_error
 
     @Property(bool, constant=True)
     def installSupported(self) -> bool:
@@ -270,10 +278,8 @@ class AppMenuBridge(QObject):
 
     @Slot()
     def checkUpdate(self) -> None:
-        """用户点了「检查更新」——**一定要给回应**（见模块说明）。
-
-        有新版且能应用内更新时打开更新小窗；否则回退到直接打开发布页。
-        """
+        """用户点了「检查更新」：先把阶段置为 checking（小窗随即打开），再查询。"""
+        self._set_check_state("checking")
         self._start(manual=True)
 
     # ---------- 应用内更新 ----------
@@ -362,6 +368,14 @@ class AppMenuBridge(QObject):
         那一步需要打包态（见 installUpdate）。
         """
         return info.asset_url.startswith("https://")
+
+    def _set_check_state(self, state: str, error: str = "") -> None:
+        """设置手动检查阶段 / 错误并按需通知小窗。"""
+        if self._check_state == state and self._check_error == error:
+            return
+        self._check_state = state
+        self._check_error = error
+        self.updateCheckChanged.emit()
 
     def _set_update_state(
         self,
@@ -479,20 +493,21 @@ class AppMenuBridge(QObject):
 
         log.info("手动检查更新：%s", info)
         if info.state == "newer":
-            if self._can_self_update(info):
-                self._prepare_update_prompt(info)
-            else:
-                self.statusMessage.emit(
-                    f"发现新版本 {info.tag}（当前 v{__version__}），已打开发布页")
-                QDesktopServices.openUrl(QUrl(info.url))
+            # 有新版：小窗展示版本信息并下载；无安装包资产时小窗提供打开发布页入口
+            self._set_check_state(
+                "available" if self._can_self_update(info)
+                else "available_external")
+            self._prepare_update_prompt(info)
         elif info.state == "latest":
-            self.statusMessage.emit(f"已是最新版本（v{__version__}）")
+            self._set_check_state("latest")
         elif info.state == "no_release":
-            self.statusMessage.emit("仓库还没有发布过版本，暂时无从比对")
+            self._set_check_state("no_release")
         else:
-            msg = f"检查更新失败：{info.error or '未知原因'}"
-            self.statusMessage.emit(msg)
-            self.alertMessage.emit(msg)
+            msg = info.error or "未知原因"
+            log.info("检查更新失败：%s", msg)
+            self._set_check_state("failed", error=msg)
+            # 小窗关掉时也要有反馈，顶部提示条兜一层
+            self.alertMessage.emit(f"检查更新失败：{msg}")
 
     def _prepare_update_prompt(self, info: UpdateInfo) -> None:
         """记录待更新的发布信息并通知 QML 打开更新小窗。

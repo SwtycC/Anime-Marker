@@ -453,7 +453,11 @@ ApplicationWindow {
         onTriggered: function (action) {
             // 上下文属性在组件预览 / 静态检查时不存在，统一兜一层
             if (typeof appMenu === "undefined" || !appMenu) return
-            if (action === "update")      appMenu.checkUpdate()
+            if (action === "update") {
+                // 先开小窗再查询：结果（新版 / 已是最新 / 失败）都在小窗里回显
+                updateDialog.open()
+                appMenu.checkUpdate()
+            }
             else if (action === "logs")   appMenu.openLogsDir()
             else if (action === "help")   appMenu.openHelp()
             else if (action === "about")  aboutDialog.open()
