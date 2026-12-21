@@ -119,3 +119,12 @@ def qml_dir() -> Path:
         base = Path(getattr(sys, "_MEIPASS", os.path.abspath(".")))
         return base / "qml"
     return project_root() / "app" / "qml"
+
+
+def third_party_licenses_path() -> Path:
+    """第三方组件许可证说明的路径（开发态在项目根，打包态在 _MEIPASS 根）。"""
+    if is_frozen():
+        base = Path(getattr(sys, "_MEIPASS", os.path.abspath(".")))
+    else:
+        base = project_root()
+    return base / "THIRD_PARTY_LICENSES.md"

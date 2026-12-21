@@ -29,7 +29,8 @@ from app.core.updater import (
     DownloadResult, clear_update_dir, download_installer, launch_installer,
 )
 from app.utils.paths import (
-    is_frozen, logs_dir, project_root, resource_path, update_temp_dir,
+    is_frozen, logs_dir, project_root, resource_path, third_party_licenses_path,
+    update_temp_dir,
 )
 from app.utils.qt_thread import NamedThread, retire_worker
 
@@ -236,6 +237,21 @@ class AppMenuBridge(QObject):
     def openRepo(self) -> bool:
         """打开项目主页（「关于」小窗里的仓库链接）。"""
         return bool(QDesktopServices.openUrl(QUrl(REPO_PAGE)))
+
+    @Slot(result=bool)
+    def openThirdPartyLicenses(self) -> bool:
+        """用系统默认程序打开第三方组件许可证说明（「关于」小窗里的链接）。"""
+        path = third_party_licenses_path()
+        if not path.exists():
+            log.warning("第三方许可证文件不存在：%s", path)
+            self.statusMessage.emit(
+                "第三方许可证文件缺失（打包时漏了 THIRD_PARTY_LICENSES.md？）")
+            return False
+        ok = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        log.info("打开第三方许可证说明：%s（%s）", path, "成功" if ok else "失败")
+        if not ok:
+            self.statusMessage.emit(f"打不开文件：{path}")
+        return bool(ok)
 
     @Slot(result=bool)
     def openIssues(self) -> bool:

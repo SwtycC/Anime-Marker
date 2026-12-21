@@ -469,6 +469,17 @@ ApplicationWindow {
         id: aboutDialog
         objectName: "aboutDialog"
         version: appVersion
+        changelog: typeof appChangelog !== "undefined" && appChangelog
+                   ? appChangelog : []
+        onHistoryRequested: changelogDialog.open()
+    }
+
+    // 更新日志小窗（全部版本，数据与「关于」小窗同源）
+    ChangelogDialog {
+        id: changelogDialog
+        objectName: "changelogDialog"
+        history: typeof appChangelogHistory !== "undefined" && appChangelogHistory
+                 ? appChangelogHistory : []
     }
 
     // 应用内更新小窗（下载 / 校验 / 静默安装，状态由 appMenu 驱动）

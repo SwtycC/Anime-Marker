@@ -26,6 +26,7 @@ from app.bridges import (
 # 季数展示已写死（界面已移除该选项）
 from app.bridges.scanner import SEASON_DISPLAY
 from app.core.bangumi_api import BangumiClient
+from app.core.changelog import get_entries, get_history
 from app.core.config import Config
 from app.core.database import Database
 from app.core.qbittorrent_api import QbClient
@@ -456,6 +457,9 @@ class QmlApp:
         # ---- 上下文对象 ----
         ctx = self.engine.rootContext()
         ctx.setContextProperty("appVersion", __version__)
+        # 「关于」小窗展示的当前版本更新内容；「更新日志」小窗展示全部版本（见 core/changelog.py）
+        ctx.setContextProperty("appChangelog", get_entries(__version__))
+        ctx.setContextProperty("appChangelogHistory", get_history())
         # 图标目录基地址：由 Python 注入（相对路径在开发态/打包态结构不同），
         # 末尾保留斜杠；转 file:// URL 是因为 QML 不认 Windows 反斜杠
         icons_base = QUrl.fromLocalFile(

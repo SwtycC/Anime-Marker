@@ -42,3 +42,6 @@ CollectTypeSelector 1.0 CollectTypeSelector.qml
 SubscriptionForm 1.0 SubscriptionForm.qml
 RssDownloaderDialog 1.0 RssDownloaderDialog.qml
 UpdateDialog 1.0 UpdateDialog.qml
+ChangelogList 1.0 ChangelogList.qml
+ChangelogDialog 1.0 ChangelogDialog.qml
+AboutDialog 1.0 AboutDialog.qml
