@@ -1,8 +1,13 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 
+// library / inprogress 是 Python 注入的上下文属性，qmllint 看不到它们。
+// qmllint disable unqualified
+
 // 「上传」小窗：把本地看过、Bangumi 还没标的集批量补传。
-// 一行 = 一集（动漫名 · EP7 · 集名）；勾选状态存在对话框的 selected 里（唯一真相）：
+// 一行 = 一集（动漫名 · EP7 · 集名）；勾选状态存在对话框的 selected 里：
 // 复选框点击会断绑定，ListView 也只创建可见行 delegate，状态不能放在行里。
 // 放在动态页而非「在看」页：补传发生在看到某行只有「本地」tag 时。
 Window {
@@ -65,7 +70,7 @@ Window {
     function checkAll(value) {
         var m = ({})
         if (value === true) {
-            for (var i = 0; i < dlg.items.length; i++)
+            for (let i = 0; i < dlg.items.length; i++)
                 m[dlg.items[i].episodeId] = true
         }
         dlg.selected = m
@@ -75,7 +80,7 @@ Window {
 
     function countSelected() {
         var n = 0
-        for (var k in dlg.selected)
+        for (let k in dlg.selected)
             if (dlg.selected[k] === true)
                 n += 1
         return n
@@ -87,7 +92,7 @@ Window {
 
     function selectedIds() {
         var out = []
-        for (var k in dlg.selected)
+        for (let k in dlg.selected)
             if (dlg.selected[k] === true)
                 out.push(parseInt(k, 10))
         return out
@@ -123,7 +128,8 @@ Window {
             if (!dlg.uploading && dlg.status.indexOf("补传") !== 0)
                 return
             dlg.status = text
-            if (text.indexOf("补传完成") === 0) {
+            // 「补传中止」也是终态（Token 失效），同样要释放按钮并刷新已成功的部分
+            if (text.indexOf("补传完成") === 0 || text.indexOf("补传中止") === 0) {
                 dlg.uploading = false
                 // 传过的会从清单里消失；把结果留在这行，别被 reload 清掉
                 dlg.reload()
@@ -204,7 +210,7 @@ Window {
         ListView {
             id: list
             width: parent.width
-            height: Math.max(120, parent.height - y - footer.height
+            height: Math.max(120, parent.height - y - footerRow.height
                              - Theme.spacingMd * 2)
             clip: true
             model: dlg.items
@@ -214,6 +220,7 @@ Window {
             ScrollBar.vertical: AppScrollBar { policy: ScrollBar.AsNeeded }
 
             delegate: Rectangle {
+                id: uploadRow
                 required property var modelData
 
                 width: list.width
@@ -228,7 +235,7 @@ Window {
                     CheckBoxLine {
                         id: rowBox
                         anchors.verticalCenter: parent.verticalCenter
-                        objectName: "uploadDialogRow_" + modelData.episodeId
+                        objectName: "uploadDialogRow_" + uploadRow.modelData.episodeId
                         text: ""                      // 只取方框，文字另排（要对齐）
                         enabled: !dlg.uploading
                         // 多选用方框而非开关：开关语义是「本行功能开/关」。
@@ -237,14 +244,14 @@ Window {
                         // 不能绑 checked：组件点击时内部赋值会永久断绑定；
                         // 改为创建时 + 集合变化时各同步一次。
                         Component.onCompleted:
-                            rowBox.checked = dlg.isChecked(modelData.episodeId)
+                            rowBox.checked = dlg.isChecked(uploadRow.modelData.episodeId)
                         onToggled: function (value) {
-                            dlg.setChecked(modelData.episodeId, value)
+                            dlg.setChecked(uploadRow.modelData.episodeId, value)
                         }
                         Connections {
                             target: dlg
                             function onSelectionChanged() {
-                                rowBox.checked = dlg.isChecked(modelData.episodeId)
+                                rowBox.checked = dlg.isChecked(uploadRow.modelData.episodeId)
                             }
                         }
                     }
@@ -253,7 +260,7 @@ Window {
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
                         width: Math.round(parent.width * 0.36)
-                        text: modelData.title
+                        text: uploadRow.modelData.title
                         color: Theme.textPrimary
                         font.pixelSize: Theme.fontMd
                         elide: Text.ElideRight
@@ -270,7 +277,7 @@ Window {
                         Text {
                             id: rowEpLabel
                             anchors.centerIn: parent
-                            text: "EP" + dlg.fmtIndex(modelData.epIndex)
+                            text: "EP" + dlg.fmtIndex(uploadRow.modelData.epIndex)
                             color: Theme.accent
                             font.pixelSize: Theme.fontXs
                         }
@@ -280,7 +287,7 @@ Window {
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width - x
-                        text: modelData.epTitle || "（无标题）"
+                        text: uploadRow.modelData.epTitle || "（无标题）"
                         color: Theme.textTertiary
                         font.pixelSize: Theme.fontSm
                         elide: Text.ElideRight
@@ -309,7 +316,7 @@ Window {
         // 按自然顺序排，宽度由两个按钮宽度反推；
         // 不要用 RTL + childrenRect 算宽度（实测文字会排到窗口左边之外）。
         Row {
-            id: footer
+            id: footerRow
             width: parent.width
             spacing: Theme.spacingMd
 
