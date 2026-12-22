@@ -1,96 +1,73 @@
-import QtQuick
-import QtQuick.Controls
+pragma ComponentBehavior: Bound
 
-// 海报墙「排序」胶囊。
-//
-// **为什么单独做一个控件、而不是塞进筛选面板**：
-//   ① 语义不同：筛选面板每行都是"缩小结果集"，排序只改顺序 ——
-//      混进去会让面板里「全部」这个 chip 的含义变得含糊；
-//   ② 使用频率不同：筛选设定一次基本不动，排序经常来回切。
-//      让高频操作藏进"点开 → 滚动找 → 点选 → 收起"代价太大；
-//   ③ 状态要看得见：排序是**当前态**，不像筛选那样能从卡片数量感知。
-//      胶囊上直接写「名称 / 评分 / 日期」，一眼知道现在按什么排。
-//
-// 视觉与交互沿用 `TagFilterPill` 那一套（收起 = 圆形按钮、展开 = 白底面板、
-// 宽度动画把右侧搜索胶囊顶向右），只是内容简单得多：一列单选项。
-//
-// **本组件不持有排序状态**：当前值（`current`）与选项（`options`）都由页面
-// 传入，点选只发 `picked` 信号。这样"谁改排序"只有一个源头（后端），
-// 组件被销毁重建也不会丢状态。
+import QtQuick
+
+// 海报墙「排序」胶囊，视觉与交互沿用 TagFilterPill；本组件不持有排序状态，
+// 当前值与选项由页面传入，点选只发 picked 信号。
 Item {
     id: root
 
-    /// 当前排序方式的值（如 `"name"`），由页面绑定
+    // 当前排序方式的值（如 "name"），由页面绑定。
     property string current: "name"
-    /// 选项模型：`[{"value": "name", "label": "名称"}, ...]`
+    // 选项模型：[{"value": "name", "label": "名称"}, ...]
     property var options: []
 
-    /// 展开 / 收起（由页面持有，外部"点空白处收起"也要能改它）
+    // 展开/收起状态由页面持有，外部"点空白处收起"也会修改它。
     property bool opened: false
 
     signal picked(string value)
 
-    /// ---- 排名刷新----
-    /// 是否正在刷新（后端 `rankRefreshing`）
+    // ---- 排名刷新 ----
+    // 是否正在刷新（后端 rankRefreshing）。
     property bool refreshing: false
-    /// 进度文案（"刷新排名… 23/106"），空闲空串
+    // 进度文案（"刷新排名… 23/106"），空闲时为空串。
     property string progressText: ""
-    /// 上次刷新时间的人话（"3 天前" / "从未刷新"）
+    // 上次刷新时间的文案（"3 天前" / "从未刷新"）。
     property string lastRefreshedText: ""
-    /// 点了「刷新排名」
     signal refreshRequested()
+    // 是否显示底部「刷新排名」行，Bangumi 关闭时隐藏。
+    property bool showRefresh: true
 
-    /// 展开后的面板宽度。三项文案都很短，320 足够（含内边距）
+    // 展开后的面板宽度（含内边距）；选项文案都很短，320 足够。
     property int panelWidth: 320
 
     readonly property int collapsedSize: Theme.navButtonSize
     readonly property int _pad: Theme.spacingMd
-    //: 投影留白（与 TagFilterPill / SearchPill 同一约定，值也一样）
+    // 投影留白，与 TagFilterPill / SearchPill 同一约定。
     readonly property int _shadowPad: 6
 
-    /// 当前选中项的文案（收起态显示在按钮旁）
+    // 当前选中项的文案，收起态显示在按钮旁。
     function currentLabel() {
-        for (var i = 0; i < options.length; i++)
+        for (let i = 0; i < options.length; i++)
             if (options[i].value === current)
                 return options[i].label
         return ""
     }
 
-    /// 收起态 = 圆形；展开后 = 一个"按钮 + 文字"的胶囊。
-    ///
-    /// **为什么收起时也要比一个纯圆宽**：排序是"有状态的"，只用一个图标
-    /// 看不出现在按什么排。所以收起态就带上当前值（「名称」）。
-    /// 宽度按文字实际宽度算，三项文案长度不同也不会跳动。
+    // 收起态宽度：图标 + 当前值文案；收起时也显示当前值，否则看不出按什么排。
     readonly property real _collapsedW:
         collapsedSize + Theme.spacingSm + collapsedLabel.implicitWidth
         + Theme.spacingMd
 
-    /// 展开后的面板内容高度（一行标题 + 每个选项一行 + 底部内边距）。
-    ///
-    /// **提到 root 上算、让 body 与 panel 都引用它**：
-    /// 曾经写成 `panel.height: body.height`，`body.height` 又依赖
-    /// `options.length` —— Qt 在解析这种"父项与子项互相引用"时把高度
-    /// 当成 0，结果面板里**一行都不渲染**（点了评分/日期像没反应，
-    /// 其实信号已经发到后端了）。
-    /// 现在依赖是单向的：`_panelHeight`（纯输入）→ body / panel 各自读取。
-    /// 底部「刷新排名」那一行的高度（分隔线 + 一行文字）
+    // 底部「刷新排名」行的高度。
     readonly property int _refreshRowHeight: 40
 
+    // 面板内容高度（顶部条 + 每个选项一行 + 底部刷新行 + 内边距），在 root 上计算后由 body/panel 引用；
+    // 不能写成 panel.height: body.height，父子互相引用会让高度被算成 0、面板一行都不渲染。
     readonly property real _panelHeight:
         collapsedSize + Theme.lineThin + options.length * 32
-        + _refreshRowHeight + _pad
+        + (showRefresh ? _refreshRowHeight : 0) + _pad
 
     width: opened ? panelWidth : _collapsedW
-    // **root 高度恒为收起态**（同 TagFilterPill）：height 参与父级布局
-    // （headerBox 的 Row 顶对齐 + headerBox 高度），跟着面板一起长会把
-    // 整片海报网格顶下去。面板本身以**溢出子项**的方式向下画。
+    // root 高度恒为收起态：height 参与父级布局，跟着面板长会把整片网格顶下去；
+    // 面板以溢出子项方式向下绘制。
     height: collapsedSize + _shadowPad
 
     Behavior on width {
         NumberAnimation { duration: Theme.durSlow; easing.type: Easing.OutCubic }
     }
 
-    // ---- 投影层（与 TagFilterPill 同一手法：两层低透明度圆角矩形）----
+    // ---- 投影层（与 TagFilterPill 同一手法）----
     Repeater {
         model: 2
 
@@ -113,9 +90,9 @@ Item {
         x: 0
         y: root._shadowPad / 2
         width: root.width
-        // 高度取 root 上算好的 `_panelHeight`（单向依赖，见那里的说明）
+        // 取 root 上算好的 _panelHeight（单向依赖，见其说明）。
         height: root.opened ? root._panelHeight : root.collapsedSize
-        // 收起 = 胶囊（两端半圆）；展开 = 圆角长方形
+        // 收起为胶囊（两端半圆），展开为圆角长方形。
         radius: root.opened ? Theme.radiusLg : height / 2
         color: root.opened
                ? Theme.surfaceBg
@@ -134,22 +111,19 @@ Item {
 
         HoverHandler { id: hover }
 
-        // ---- 收起态的内容：图标 + 当前文案 ----
-        //
-        // 收起时整块就是按钮本身，所以文字要跟着淡出/淡入，而不是被
-        // 宽度动画硬挤（挤会先变成省略号，很脏）。
+        // ---- 收起态内容：图标 + 当前文案 ----
+        // 文字随面板淡出/淡入而非被宽度动画硬挤，避免出现省略号。
         Item {
             id: collapsedContent
             width: root._collapsedW
             height: root.collapsedSize
-            opacity: root.opened ? 0 : 1   // 展开瞬间让位给面板内容
+            opacity: root.opened ? 0 : 1   // 展开时让位给面板内容
             visible: opacity > 0
 
             Behavior on opacity {
                 NumberAnimation { duration: Theme.durFast }
             }
 
-            // 排序图标：三条横线、长度递减（常见的"排序"符号）
             Column {
                 anchors.verticalCenter: parent.verticalCenter
                 x: Math.round((root.collapsedSize - width) / 2)
@@ -179,7 +153,7 @@ Item {
             }
         }
 
-        // 收起态点击 → 展开；已展开时不响应（展开后由顶部条收起）
+        // 收起态点击展开；已展开时不响应（由顶部条收起）。
         MouseArea {
             anchors.fill: parent
             enabled: !root.opened
@@ -189,14 +163,11 @@ Item {
         }
 
         // ---- 展开态 ----
-        //
-        // 面板内容整体**定宽**（panelWidth）：宽度动画期间若跟着变宽，
-        // 文字会一路重排、抖到动画结束（同 TagFilterPill 的踩坑）。
+        // 面板内容定宽（panelWidth），避免宽度动画期间文字重排抖动。
         Item {
             id: panel
             width: root.panelWidth
-            // **不要写 `height: body.height`**（那是循环依赖，
-            // 高度会被算成 0，面板里一行都不渲染）。见 root._panelHeight。
+            // 不能写 height: body.height，父子循环依赖会让高度算成 0；见 root._panelHeight。
             height: root._panelHeight
             visible: root.opened
             opacity: root.opened ? 1 : 0
@@ -205,7 +176,7 @@ Item {
                 NumberAnimation { duration: Theme.durFast }
             }
 
-            // 顶部条：标题 + 收起按钮（点整条收起）
+            // 顶部条：标题 + 收起按钮，点整条收起。
             Item {
                 id: topStrip
                 width: parent.width
@@ -227,7 +198,7 @@ Item {
                     width: 14
                     height: 14
                     kind: "chevron"
-                    rotation: -90          // 朝上 = "点这里收起"
+                    rotation: -90          // 朝上表示收起
                     color: Theme.textTertiary
                 }
 
@@ -246,7 +217,6 @@ Item {
                 }
             }
 
-            // 选项列表：一列单选
             Column {
                 id: optionsColumn
                 anchors.top: topStrip.bottom
@@ -257,6 +227,7 @@ Item {
                     model: root.options
 
                     delegate: Rectangle {
+                        id: optionRow
                         required property var modelData
 
                         readonly property bool active:
@@ -264,7 +235,7 @@ Item {
 
                         width: panel.width
                         height: 32
-                        color: active ? Theme.accentSoft
+                        color: optionRow.active ? Theme.accentSoft
                              : (optArea.containsMouse ? Theme.hoverFill
                                                       : "transparent")
 
@@ -276,21 +247,18 @@ Item {
                             anchors.left: parent.left
                             anchors.leftMargin: root._pad
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.label
-                            color: active ? Theme.accent : Theme.textPrimary
+                            text: optionRow.modelData.label
+                            color: optionRow.active ? Theme.accent : Theme.textPrimary
                             font.pixelSize: Theme.fontSm
-                            font.weight: active ? Font.DemiBold : Font.Normal
+                            font.weight: optionRow.active ? Font.DemiBold : Font.Normal
                         }
 
-                        // 选中态打勾（单选视觉，比只有底色更明确）。
-                        // **用文字 ✓ 而不是图标**：resources/icons 里没有
-                        // 勾选图标，而为它单独加一个 SVG 不值当 ——
-                        // 详情页集数行也是用文字 ✓ 表示"已看"，风格一致。
+                        // 选中态用文字 ✓ 而非图标：图标库里没有勾选图标，且详情页集数行同样用 ✓ 表示已看。
                         Text {
                             anchors.right: parent.right
                             anchors.rightMargin: root._pad
                             anchors.verticalCenter: parent.verticalCenter
-                            visible: parent.active
+                            visible: optionRow.active
                             text: "✓"
                             color: Theme.accent
                             font.pixelSize: Theme.fontSm
@@ -304,7 +272,7 @@ Item {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 root.opened = false
-                                root.picked(String(modelData.value))
+                                root.picked(String(optionRow.modelData.value))
                             }
                         }
                     }
@@ -312,18 +280,12 @@ Item {
             }
 
             // ---- 底部：刷新排名 ----
-            //
-            // **为什么放在这里而不是设置页**：它只对"按排名排序"有意义，
-            // 放在排序面板里是"在用的地方刷新在用的数据"，不用切页。
-            // 设置页那项管的是**自动刷新的周期**，两件事分开。
-            //
-            // 左侧显示上次刷新时间，让用户自己判断要不要点；
-            // 刷新中禁用点击并显示进度（"刷新排名… 23/106"）。
+            // 刷新只对按排名排序有意义，故放在排序面板内；设置页那项管的是自动刷新周期。
             Column {
                 anchors.top: optionsColumn.bottom
                 width: parent.width
+                visible: root.showRefresh
 
-                // 分隔线
                 Rectangle {
                     width: parent.width
                     height: Theme.lineThin
@@ -349,6 +311,7 @@ Item {
 
                         // 刷新图标：刷新中旋转。
                         NavIcon {
+                            id: refreshIcon
                             anchors.verticalCenter: parent.verticalCenter
                             width: 13
                             height: 13
@@ -356,16 +319,18 @@ Item {
                             color: root.refreshing ? Theme.textTertiary
                                                    : Theme.textSecondary
 
-                            // 旋转用 NumberAnimation 做无限循环；
-                            // 停下时角度归零，避免停在半途
+                            // 旋转由独立动画驱动，不能用 NumberAnimation on rotation（会与 rotation 绑定冲突）。
                             rotation: 0
-                            NumberAnimation on rotation {
-                                running: root.refreshing
-                                from: 0
-                                to: 360
-                                duration: 900
-                                loops: Animation.Infinite
-                            }
+                        }
+
+                        NumberAnimation {
+                            target: refreshIcon
+                            property: "rotation"
+                            running: root.refreshing
+                            from: 0
+                            to: 360
+                            duration: 900
+                            loops: Animation.Infinite
                         }
 
                         Column {
