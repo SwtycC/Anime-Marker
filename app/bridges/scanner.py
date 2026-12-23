@@ -62,6 +62,8 @@ class ScannerBridge(QObject):
         self._on_finished_hook = None
         # 本次扫描是否为单条目重扫（决定完成后要不要发起在看/动态同步）
         self._single_scan = False
+        # 本次扫描是否由用户手动触发（False 时 QML 不弹提示条）
+        self._manual = True
         # 本次是否为「添加动漫」（弹窗选目录发起），完成后经 subjectAdded 回传新条目 id
         self._adding = False
         # 本次「添加动漫」新入库的 subject_id（0 = 未入库）
@@ -70,6 +72,8 @@ class ScannerBridge(QObject):
         self._last_match_requested = True
         # 详情页重扫的目标条目本来就关联 Bangumi 吗（决定"没重新匹配"是否报未匹配）
         self._target_linked = False
+        # 本轮是否有条目匹配失败但保留了原有 Bangumi 匹配（结论据此改写）
+        self._kept_match = False
         # 本次扫描的结论文案（空串 = 还没扫过）
         self._result_summary = ""
 
@@ -115,6 +119,11 @@ class ScannerBridge(QObject):
         return self._single_scan
 
     @Property(bool, notify=runningChanged)
+    def manual(self) -> bool:
+        """本次扫描是否由用户手动触发。"""
+        return self._manual
+
+    @Property(bool, notify=runningChanged)
     def lastMatchRequested(self) -> bool:
         """本次「添加动漫」是否勾选了"匹配 Bangumi"（决定播报要不要提"未匹配"）。"""
         return self._last_match_requested
@@ -143,6 +152,8 @@ class ScannerBridge(QObject):
                 return "扫描完成：已加入"
             return "扫描完成：未匹配"
         # 详情页重扫：目标条目本来就关联 Bangumi 时，没重新匹配也算"已匹配"
+        if self._kept_match:
+            return "扫描完成：匹配失败，保留原匹配"
         return ("扫描完成：已匹配"
                 if (self._matched or self._target_linked)
                 else "扫描完成：未匹配")
@@ -169,6 +180,7 @@ class ScannerBridge(QObject):
         if self._running:
             log.info("扫描已在运行，忽略本次请求")
             return
+        self._manual = True
         err = self.validate()
         if err:
             self.failed.emit(err)
@@ -179,6 +191,7 @@ class ScannerBridge(QObject):
         self._pending = 0
         self._current = 0
         self._total = 0
+        self._kept_match = False
 
         worker = ScanWorker(
             self._config.library_paths,
@@ -205,6 +218,7 @@ class ScannerBridge(QObject):
         worker.failed.connect(self._on_failed)
         worker.aborted.connect(self._on_scan_aborted)
         worker.match_failed.connect(self._on_match_failed)
+        worker.match_kept.connect(self._on_match_kept)
         worker.item_pending.connect(self._on_pending)
 
         self._worker = worker
@@ -217,15 +231,32 @@ class ScannerBridge(QObject):
 
     @Slot(int)
     def startSubject(self, subject_id: int) -> None:
-        """单个条目重新扫描（详情页「重扫」按钮）。
-
-        媒体库路径照常传下去（只用于复算祖先上下文，候选来源由 only_folder 决定），
-        这样单扫与全扫算出的关键词与 series_name 一致。
-        """
+        """手动重扫单个条目（详情页 / 下载器弹窗）。"""
         if self._running:
             log.info("扫描进行中，忽略单条目扫描请求")
             self.logMessage.emit("扫描正在进行中，请稍候")
             return
+        self._manual = True
+        self._start_subject(subject_id)
+
+    @Slot(int)
+    def startSubjectAuto(self, subject_id: int) -> None:
+        """下载完成后自动重扫单个条目；静默，只写日志。"""
+        if self._running:
+            log.info("扫描进行中，跳过自动重扫 subject_id=%s", subject_id)
+            return
+        self._manual = False
+        self._start_subject(subject_id)
+
+    def _start_subject(self, subject_id: int) -> None:
+        """启动单条目重扫（异步）。
+
+        媒体库路径照常传下去（只用于复算祖先上下文，候选来源由 only_folder 决定），
+        这样单扫与全扫算出的关键词与 series_name 一致。
+
+        Args:
+            subject_id: 本地条目 id。
+        """
         if self._api is None:
             self.failed.emit("Bangumi API 未初始化")
             return
@@ -247,6 +278,7 @@ class ScannerBridge(QObject):
         self._pending = 0
         self._current = 0
         self._total = 0
+        self._kept_match = False
 
         worker = ScanWorker(
             # 媒体库路径只用于复算祖先上下文，不参与挑选候选
@@ -273,6 +305,7 @@ class ScannerBridge(QObject):
         worker.failed.connect(self._on_failed)
         worker.aborted.connect(self._on_scan_aborted)
         worker.match_failed.connect(self._on_match_failed)
+        worker.match_kept.connect(self._on_match_kept)
         worker.item_pending.connect(self._on_pending)
 
         self._worker = worker
@@ -377,6 +410,7 @@ class ScannerBridge(QObject):
         self._pending = 0
         self._current = 0
         self._total = 0
+        self._kept_match = False
 
         worker = ScanWorker(
             # 媒体库路径只用于复算祖先上下文，不参与挑候选
@@ -404,10 +438,12 @@ class ScannerBridge(QObject):
         worker.failed.connect(self._on_failed)
         worker.aborted.connect(self._on_scan_aborted)
         worker.match_failed.connect(self._on_match_failed)
+        worker.match_kept.connect(self._on_match_kept)
         worker.item_pending.connect(self._on_pending)
 
         self._worker = worker
         self._single_scan = True          # 单条添加不触发「在看/动态」同步
+        self._manual = True
         self._adding = True
         self._added_subject_id = 0
         # 记下用户有没有勾选匹配，播报"未匹配"的前提取决于它（见 _make_summary）
@@ -506,13 +542,17 @@ class ScannerBridge(QObject):
         """
         self._set_running(False)
         self._result_summary = (
-            f"扫描中止：{reason}。已先按本地条目入库 {total} 个"
-            f"（无封面、名字取目录名），可先浏览海报墙；联网后重新扫描即可自动匹配。")
+            f"扫描中止：{reason}；已按本地入库 {total} 个（联网后可重扫）")
         self.resultSummaryChanged.emit()
         log.warning("扫描提前结束（%s/%s）：%s", done, total, reason)
         self.finished.emit(self._matched, self._pending)
 
     def _on_match_failed(self, name: str, reason: str) -> None:
-        """某条目因网络原因未匹配上 → 原样转发给 QML 弹黄色提示。"""
+        """某条目因网络原因未匹配上 → 转发给 QML（仅手动触发时弹提示）。"""
         log.warning("条目联网匹配失败：%s（%s）", name, reason)
         self.matchFailed.emit(name, reason)
+
+    def _on_match_kept(self, name: str, reason: str) -> None:
+        """匹配失败但保留了原有 Bangumi 匹配 → 记录用于改写结论文案。"""
+        log.info("条目 %s 匹配失败（%s），保留原有 Bangumi 匹配", name, reason)
+        self._kept_match = True

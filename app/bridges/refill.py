@@ -33,8 +33,6 @@ class EpisodeRefillBridge(QObject):
     runningChanged = Signal()
     # 一批补全结束：(回填条数, 涉及条目数)
     finished = Signal(int, int)
-    # 后台补全遇到网络故障，参数为可展示原因；每次连续故障只发一次，成功一批后重置。
-    networkFailed = Signal(str)
 
     # 启动补偿回调的兜底延迟，防止回调未注入时补全永不运行；与正常触发取较早者。
     STARTUP_FALLBACK_MS = 60_000
@@ -61,8 +59,6 @@ class EpisodeRefillBridge(QObject):
         self._running = False
         # 连续网络失败次数，决定退避档位；成功一批归零
         self._retry_index = 0
-        # 本轮连续故障是否已弹过提示
-        self._network_announced = False
         # 「扫描是否正在进行」查询回调（QmlApp 注入）
         self._scan_busy = None
         # 补完后的通知回调（QmlApp 注入，让详情页重取集数）
@@ -209,13 +205,8 @@ class EpisodeRefillBridge(QObject):
             delay = self.RETRY_DELAYS_MS[
                 min(self._retry_index, len(self.RETRY_DELAYS_MS) - 1)]
             self._retry_index += 1
-            log.info("集标题补全遇到网络错误，%s 秒后重试",
-                     delay // 1000)
-            if not self._network_announced:
-                self._network_announced = True
-                self.networkFailed.emit(
-                    (detail or "网络请求失败")
-                    + " —— 集标题补全将自动重试")
+            log.info("集标题补全遇到网络错误（%s），%s 秒后重试",
+                     detail or "网络请求失败", delay // 1000)
             self._schedule(delay, replace=True)
         elif error == ERR_AUTH:
             # Token 失效：自动重试没有意义，等「配置保存」来唤醒
@@ -223,8 +214,6 @@ class EpisodeRefillBridge(QObject):
                         "（改好 Token 后会自动重试）")
         else:
             self._retry_index = 0
-            # 成功一批后解除"已提醒"，下次故障重新弹
-            self._network_announced = False
 
     # ---------- 退出 ----------
     def wait_worker(self, ms: int = 7000) -> None:

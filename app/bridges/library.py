@@ -370,6 +370,8 @@ class LibraryBridge(QObject):
     tagsBySubjectChanged = Signal()
     # 状态栏提示
     statusMessage = Signal(str)
+    # 手动排名刷新的提示：先发「排名刷新中…」常驻，结束后发结论替换
+    rankNotice = Signal(str)
     sortModeChanged = Signal()
     # 排名刷新进度/状态变化
     rankStateChanged = Signal()
@@ -411,6 +413,8 @@ class LibraryBridge(QObject):
         self._rank_worker: Optional[_RankRefreshWorker] = None
         # 进度文案（状态栏用），空闲为空串
         self._rank_progress = ""
+        # 本轮排名刷新是否手动触发：启动后的自动刷新静默，只写日志
+        self._rank_manual = True
         # 启动后的延迟计时器，避开启动瞬间的请求高峰
         self._rank_startup_timer: Optional[QTimer] = None
 
@@ -469,7 +473,7 @@ class LibraryBridge(QObject):
         if not self._bangumi_enabled():
             log.info("Bangumi 已关闭，跳过自动排名刷新")
             return
-        self.refreshRank()
+        self._refresh_rank(manual=False)
 
     def waitRankWorker(self, ms: int = 7000) -> None:
         """退出时先停止、再等待排名刷新线程（须在 `db.close()` 之前调用）。
@@ -491,19 +495,41 @@ class LibraryBridge(QObject):
         except RuntimeError:            # C++ 对象已被回收
             pass
 
+    def _notify_rank(self, text: str) -> None:
+        """按触发来源决定是否发出排名刷新提示，自动刷新静默。
+
+        Args:
+            text: 提示文案。
+        """
+        if self._rank_manual:
+            self.rankNotice.emit(text)
+
     @Slot()
     def refreshRank(self) -> None:
-        """手动或自动触发一轮排名与评分刷新（异步）。"""
+        """手动刷新排名与评分（异步）。"""
+        self._refresh_rank(manual=True)
+
+    def _refresh_rank(self, manual: bool) -> None:
+        """一轮排名与评分刷新（异步）：手动触发才提示，自动触发只写日志。
+
+        Args:
+            manual: 是否用户手动触发。
+        """
         if self._api is None:
-            self.statusMessage.emit("未配置 Bangumi，无法刷新排名")
+            if manual:
+                self.statusMessage.emit("未配置 Bangumi")
             return
         if not self._bangumi_enabled():
             log.info("Bangumi 已关闭，忽略排名刷新请求")
-            self.statusMessage.emit("Bangumi 已关闭，无法刷新排名")
+            if manual:
+                self.statusMessage.emit("Bangumi 已关闭")
             return
         try:
             if self._rank_worker is not None and self._rank_worker.isRunning():
-                self.statusMessage.emit("排名正在刷新中，请稍候")
+                if manual:
+                    # 手动点刷新时自动刷新可能正占着线程：沿用本轮结果并向用户播报
+                    self._rank_manual = True
+                    self.rankNotice.emit("排名刷新中…")
                 return
         except RuntimeError:            # C++ 对象已被 deleteLater 回收
             pass
@@ -511,12 +537,15 @@ class LibraryBridge(QObject):
             pairs = self._db.subjects_needing_rank()
         except Exception as e:
             log.exception("读取待刷新条目失败：%s", e)
-            self.statusMessage.emit(f"刷新排名失败：{e}")
+            if manual:
+                self.statusMessage.emit(f"刷新排名失败：{e}")
             return
         if not pairs:
-            self.statusMessage.emit("没有可刷新的条目（都未匹配 Bangumi）")
+            if manual:
+                self.statusMessage.emit("没有可刷新的条目")
             return
 
+        self._rank_manual = manual
         log.info("开始刷新排名/评分：共 %s 条", len(pairs))
         w = _RankRefreshWorker(self._db, self._api, pairs)
         w.progress.connect(self._on_rank_progress)
@@ -526,6 +555,8 @@ class LibraryBridge(QObject):
         self._rank_worker = w
         self._rank_progress = f"刷新排名… 0/{len(pairs)}"
         self.rankStateChanged.emit()
+        if manual:
+            self.rankNotice.emit("排名刷新中…")
         w.start()
 
     def _on_rank_progress(self, done: int, total: int) -> None:
@@ -552,12 +583,14 @@ class LibraryBridge(QObject):
         self.subjectsChanged.emit()
 
         if fail and not ok:
-            self.statusMessage.emit(f"刷新排名失败：{error or '网络错误'}")
+            log.warning("排名刷新失败：%s", error or "网络错误")
+            self._notify_rank(f"刷新排名失败：{error or '网络错误'}")
         elif fail:
-            self.statusMessage.emit(
-                f"排名已更新 {ok} 条（{fail} 条失败，可稍后重试）")
+            log.info("排名刷新部分完成：更新 %s 条，失败 %s 条", ok, fail)
+            self._notify_rank(f"排名更新 {ok} 条，失败 {fail} 条")
         else:
-            self.statusMessage.emit(f"排名已更新（共 {total} 条）")
+            log.info("排名刷新完成：共 %s 条", total)
+            self._notify_rank(f"排名已更新（{total} 条）")
 
     def _on_rank_aborted(self, ok: int, total: int, fail: int,
                          error: str) -> None:
@@ -570,8 +603,8 @@ class LibraryBridge(QObject):
             # 已刷到的条目已落库，海报墙可能需按新排名重排
             self._dirty = True
             self.subjectsChanged.emit()
-        self.statusMessage.emit(
-            f"刷新排名中止：网络似乎不通（已完成 {ok} 条，稍后可手动重试）")
+        self._notify_rank(
+            f"排名刷新中止：网络不通（已完成 {ok} 条）")
 
     @Property(bool, notify=rankStateChanged)
     def rankRefreshing(self) -> bool:
@@ -1466,7 +1499,7 @@ class LibraryBridge(QObject):
 
         self.reload()
         return {"ok": True,
-                "message": "已从库中删除「%s」（磁盘上的文件未删除）" % label}
+                "message": "已删除「%s」（磁盘文件保留）" % label}
 
     @staticmethod
     def _remove_custom_files(subject_id: int, keep: Optional[Path] = None) -> None:
@@ -1548,7 +1581,7 @@ class LibraryBridge(QObject):
 
     @Slot(int)
     def requestTagFetch(self, subject_id: int) -> None:
-        """异步补拉该条目的前 10 个 tag 与制作公司（详情页进入时自动或手动触发）。
+        """进入详情页时异步补拉前 10 个 tag 与制作公司；静默，只写日志。
 
         幂等：tag 与制作公司都齐了才跳过；同一时刻只跑一个 worker，
         期间请求只记最后一个 subject_id，当前完成后接续。
@@ -1572,10 +1605,11 @@ class LibraryBridge(QObject):
         if not need_tags and not need_studio:
             return                      # 都齐了（幂等）
         if self._api is None:
-            self.statusMessage.emit("Bangumi 客户端未就绪，无法获取标签")
+            log.warning("Bangumi 客户端未就绪，跳过标签拉取 subject_id=%s",
+                        subject_id)
             return
 
-        self.statusMessage.emit("正在获取标签…")
+        log.info("开始拉取条目标签：subject_id=%s", subject_id)
         self._start_tag_worker(int(subject_id), int(s.bangumi_id),
                                need_tags, need_studio)
 
@@ -1607,7 +1641,7 @@ class LibraryBridge(QObject):
 
     def _on_tag_fetch_done(self, subject_id: int, ok: bool, message: str,
                            studio_written: bool = False) -> None:
-        """处理标签拉取结果并通知界面。"""
+        """处理标签拉取结果并通知界面；结果只写日志。"""
         # 这里不摘 _tag_worker：done 时线程还在跑，见 _retire_tag_worker
         if ok:
             self.tagsChanged.emit(subject_id)
@@ -1618,7 +1652,10 @@ class LibraryBridge(QObject):
             # 公司写在 subjects 里，需要海报墙重取
             self._dirty = True
             self.subjectsChanged.emit()
-        self.statusMessage.emit(message)
+        if message:
+            log.log(logging.INFO if ok else logging.WARNING,
+                    "标签拉取%s subject_id=%s：%s",
+                    "完成" if ok else "未成功", subject_id, message)
 
     def waitTagWorker(self, ms: int = 3000) -> None:
         """退出时等待进行中的标签拉取线程（QmlApp.shutdown 调用）。"""
@@ -1711,8 +1748,7 @@ class LibraryBridge(QObject):
                 why = "未配置 Bangumi Token"
             self._set_collect_type_local(
                 int(subject_id), int(collect_type),
-                why, subject_name=name,
-                disabled=not self._bangumi_enabled())
+                why, subject_name=name)
             return
         self._start_collect_worker(
             int(subject_id), int(s.bangumi_id), int(collect_type),
@@ -1724,9 +1760,15 @@ class LibraryBridge(QObject):
             getattr(self._api, "has_token", True))
 
     def _set_collect_type_local(self, subject_id: int, collect_type: int,
-                                why: str, subject_name: str = "",
-                                disabled: bool = False) -> None:
-        """只写本地快照（setCollectType 模式 ②）。"""
+                                why: str, subject_name: str = "") -> None:
+        """只写本地快照（setCollectType 模式 ②）。
+
+        Args:
+            subject_id: 本地条目 id。
+            collect_type: 目标收藏状态。
+            why: 无法写远端的原因，仅用于日志。
+            subject_name: 条目显示名，仅用于日志。
+        """
         try:
             self._db.set_subject_collect_type(subject_id, collect_type)
         except Exception as e:
@@ -1743,10 +1785,9 @@ class LibraryBridge(QObject):
         self._inprogress_dirty = True
         self.inProgressChanged.emit()
         self.collectTypeChanged.emit(int(subject_id))
-        tail = "（Bangumi 已关闭）" if disabled else ""
         self.statusMessage.emit(
-            "已标记为「%s」· 仅本地%s"
-            % (COLLECT_TYPE_NAMES.get(collect_type, ""), tail))
+            "已标记「%s」（仅本地）"
+            % COLLECT_TYPE_NAMES.get(collect_type, ""))
 
     def _start_collect_worker(self, subject_id: int, bangumi_id: int,
                               write_type: int,

@@ -296,7 +296,7 @@ Item {
                     id: refreshRow
                     width: parent.width
                     height: root._refreshRowHeight
-                    color: refreshArea.containsMouse && !root.refreshing
+                    color: refreshArea.containsMouse
                            ? Theme.hoverFill : "transparent"
 
                     Behavior on color {
@@ -356,13 +356,12 @@ Item {
                         }
                     }
 
+                    // 刷新中仍可点击：手动点了须有回应（后端提示「排名刷新中…」并沿用本轮结果）。
                     MouseArea {
                         id: refreshArea
                         anchors.fill: parent
                         hoverEnabled: true
-                        enabled: !root.refreshing
-                        cursorShape: root.refreshing ? Qt.ArrowCursor
-                                                     : Qt.PointingHandCursor
+                        cursorShape: Qt.PointingHandCursor
                         onClicked: root.refreshRequested()
                     }
                 }

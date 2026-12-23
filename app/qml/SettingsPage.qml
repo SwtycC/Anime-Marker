@@ -287,14 +287,12 @@ Item {
             const ok = settingsBridge
                        && settingsBridge.saveAll({ "ui.font_family": "" })
             if (!ok) {
-                root.statusMessage("字体已删除，但恢复系统默认失败（详见日志）")
+                root.statusMessage("字体已删除，恢复默认失败")
             } else if (selection === family) {
-                root.statusMessage("已删除字体「" + name
-                                   + "」，当前字体恢复为系统默认")
+                root.statusMessage("已删除「" + name + "」，已恢复系统默认")
             } else {
                 // 用户还选了别的字体未保存：只恢复已保存那份，界面选择不动。
-                root.statusMessage("已删除字体「" + name
-                                   + "」，已保存的字体恢复为系统默认")
+                root.statusMessage("已删除「" + name + "」，已保存字体恢复默认")
             }
         } else {
             root.statusMessage("已删除字体：" + name)
@@ -399,7 +397,7 @@ Item {
     /// 否则改了 Token 未保存时会解析出旧账号。
     function detectUsername() {
         if (!bangumiEnabledBox.checked) {
-            root.statusMessage("Bangumi 已关闭，请先启用后再检测")
+            root.statusMessage("Bangumi 已关闭")
             return
         }
         if (typeof inprogress === "undefined" || !inprogress) {
@@ -431,8 +429,7 @@ Item {
                 root.setValue("bangumi.token", root._pendingToken)
                 root.setValue("bangumi.username", username)
             }
-            root.statusMessage("已解析并保存：" + username
-                               + (nickname ? "（" + nickname + "）" : ""))
+            root.statusMessage("已保存：" + username)
         } else {
             // 失败时保留原有值（可能只是网络抖动）
             root.showTokenError(message || "Token 校验失败")
@@ -1478,7 +1475,7 @@ Item {
             if (mode === "add") {
                 // 添加成功后立刻在下拉里选中（内存值），落盘仍等「保存」。
                 root.setValue("ui.font_family", String(family || ""))
-                root.statusMessage("已添加字体：" + name + "（点「保存」后生效）")
+                root.statusMessage("已添加字体：" + name)
             } else {
                 root.statusMessage("已重命名字体：" + name)
             }

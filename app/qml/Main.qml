@@ -284,6 +284,14 @@ ApplicationWindow {
         function onStatusMessage(text) {
             banner.show(text)
         }
+        // 手动排名刷新：刷新中常驻顶部提示框，结束后由结论替换。
+        function onRankNotice(text) {
+            banner.removeKey("rank")
+            if (text === "排名刷新中…")
+                banner.show(text, false, "", 0, "rank", true)
+            else
+                banner.show(text)
+        }
     }
 
     // ============ 上传对话框（本地观看记录 → Bangumi）============
@@ -352,19 +360,8 @@ ApplicationWindow {
         // 某条目因网络原因没匹配上 → 琥珀色提示（条目已入库为待确认，非致命错误）。
         // name 参数保留在信号里（日志与将来可能的展开视图要用）。
         function onMatchFailed(name, reason) {
-            banner.show("联网匹配失败：" + reason
-                        + " —— 条目已加入待确认", true)
-        }
-    }
-
-    // ============ 后台集标题补全的故障提示 ============
-    // 补全退避重试期间原先只有日志，用户不知道 Bangumi 连不上、也不知道在重试。
-    // 后端保证每次「连续故障」只发一次（见 EpisodeRefillBridge.networkFailed），
-    // 这里不必去重；琥珀色提醒。
-    Connections {
-        target: typeof refill !== "undefined" && refill ? refill : null
-        function onNetworkFailed(text) {
-            banner.show(text, true)
+            if (scanner.manual)
+                banner.show("匹配失败：" + reason + "（已加入待确认）", true)
         }
     }
 
@@ -656,7 +653,7 @@ ApplicationWindow {
         }
     }
 
-    // ============ 在看列表拉取 → 状态栏 ============
+    // ============ 在看列表拉取 → 状态栏（失败时另弹顶部提示框）============
     Connections {
         target: typeof inprogress !== "undefined" && inprogress ? inprogress : null
 
@@ -664,8 +661,15 @@ ApplicationWindow {
             statusBar.setMessage(text, 5000)
         }
 
+        // 手动刷新的结论（收藏已更新 / 集记录已同步等）走顶部提示框；过程进度只进状态栏。
+        function onNotice(text) {
+            banner.show(text)
+        }
+
+        // 只有手动刷新才会发 failed（自动刷新静默），用户主动操作失败须有明确提示框。
         function onFailed(msg) {
             statusBar.setMessage("在看列表：" + msg, 8000)
+            banner.show("在看列表：" + msg, true)
         }
     }
 
@@ -882,8 +886,16 @@ ApplicationWindow {
         id: banner
         objectName: "banner"             // 诊断/探针用（读 messages 验文案）
 
-        // 每条消息：{ text, warn, action, subjectId }
+        // 每条消息：{ text, warn, action, subjectId, key, sticky }
         property var messages: []
+
+        // 是否还有会倒计时退场的消息（只有常驻条时停掉结算计时器）
+        readonly property bool hasExpiring: {
+            for (let i = 0; i < messages.length; i++)
+                if (messages[i].sticky !== true)
+                    return true
+            return false
+        }
 
         // 单条的高度与间距
         readonly property int _itemH: 38
@@ -914,21 +926,58 @@ ApplicationWindow {
 
         /// 追加一条提示到底部（不覆盖已有的）。
         /// warn: true 用琥珀色；action: "settings" 跳设置页 / "subject" 跳 subjectId 详情页。
-        function show(text, warn, action, subjectId) {
+        /// key 非空时先移除同 key 旧条；sticky: true 时常驻，直到 removeKey / clear。
+        function show(text, warn, action, subjectId, key, sticky) {
+            // 「—— 已走代理 xxx」这类诊断后缀不进浮条（会把框撑得过宽），需要时看状态栏或日志。
+            text = String(text).replace(/\s*——\s*已走(?:系统)?代理\s+\S+/g, "")
+            var msgKey = key ? String(key) : ""
             var list = banner.messages.slice()   // var 属性要整体赋值才会通知
+            if (msgKey !== "") {
+                const filtered = []
+                for (let i = 0; i < list.length; i++)
+                    if (list[i].key !== msgKey)
+                        filtered.push(list[i])
+                list = filtered
+            }
+            var isSticky = sticky === true
             list.push({
                 "text": text,
                 "warn": warn === true,
                 "action": (action === "settings" || action === "subject")
                           ? action : "",
                 "subjectId": (action === "subject") ? (subjectId || 0) : 0,
-                // 剩余存活时间（毫秒）
-                "life": (warn === true) ? banner._warnLife : banner._infoLife
+                "key": msgKey,
+                "sticky": isSticky,
+                // 剩余存活时间（毫秒）；常驻条不参与倒计时
+                "life": isSticky ? 0
+                                 : ((warn === true) ? banner._warnLife : banner._infoLife)
             })
-            // 超过上限时丢掉最旧的
-            while (list.length > banner._maxItems)
-                list.shift()
+            // 超过上限时丢掉最旧的（常驻条最后再考虑丢）
+            while (list.length > banner._maxItems) {
+                let drop = -1
+                for (let j = 0; j < list.length; j++)
+                    if (list[j].sticky !== true) {
+                        drop = j
+                        break
+                    }
+                if (drop < 0)
+                    break
+                list.splice(drop, 1)
+            }
             banner.messages = list
+        }
+
+        /// 移除指定 key 的提示（不存在则忽略）
+        function removeKey(key) {
+            if (!key)
+                return
+            var list = banner.messages.slice()
+            var kept = []
+            for (let i = 0; i < list.length; i++)
+                if (list[i].key !== key)
+                    kept.push(list[i])
+            if (kept.length !== list.length)
+                banner.messages = kept
         }
 
         /// 立即清空全部提示
@@ -1030,23 +1079,28 @@ ApplicationWindow {
             id: bannerTimer
             interval: 500                     // 每 0.5 秒结算一次
             repeat: true
-            running: banner.messages.length > 0
+            running: banner.messages.length > 0 && banner.hasExpiring
             onTriggered: {
                 var list = banner.messages.slice()
                 var kept = []
                 for (let i = 0; i < list.length; i++) {
                     const m = list[i]
+                    if (m.sticky === true) {
+                        kept.push(m)
+                        continue
+                    }
                     // 拷贝一份再改（var 数组里的对象就地改不发通知）
                     kept.push({
                         "text": m.text, "warn": m.warn,
                         "action": m.action, "subjectId": m.subjectId,
+                        "key": m.key || "", "sticky": false,
                         "life": m.life - bannerTimer.interval
                     })
                 }
                 // 全部过期就清空（避免留下 life 为负的死项）
                 var alive = []
                 for (let j = 0; j < kept.length; j++)
-                    if (kept[j].life > 0)
+                    if (kept[j].sticky === true || kept[j].life > 0)
                         alive.push(kept[j])
                 banner.messages = alive
             }
@@ -1060,7 +1114,7 @@ ApplicationWindow {
         target: typeof scanner !== "undefined" && scanner ? scanner : null
 
         function onRunningChanged() {
-            if (scanner.running)
+            if (scanner.running && scanner.manual)
                 banner.show("开始扫描…")
         }
 
@@ -1073,14 +1127,16 @@ ApplicationWindow {
         // 详情页重扫已关联条目会跳过重新匹配，matched 恒为 0，据此拼会误报「未匹配」
         // （措辞见 ScannerBridge._make_summary）。
         // 结论只说一句，失败原因由 onMatchFailed 的黄条负责。
+        // 下载完成后的自动扫描只写日志与状态栏，不弹提示条。
         function onFinished(matched, pending) {
-            if (scanner.resultSummary !== "")
+            if (scanner.manual && scanner.resultSummary !== "")
                 banner.show(scanner.resultSummary)
             library.reload()
         }
 
         function onFailed(msg) {
-            banner.show("扫描失败：" + msg)
+            if (scanner.manual)
+                banner.show("扫描失败：" + msg)
         }
     }
 }

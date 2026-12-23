@@ -41,8 +41,7 @@ _BRACKET_BLOCK_RE = re.compile(r"[\[【(（]([^\[\]【】()（）]*)[\]】)）]"
 # 中日文汉字（用于判断目录名是否携带作品名信息）
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-# 无意义的占位目录名（「新建文件夹」/「New Folder」）：不含作品信息，应透明穿透
-# （视频并入父层，名字不参与关键词，见 _walk 与 _build_keywords）。
+# 无信息占位目录名（「新建文件夹」/「New Folder」）：透明穿透，不参与关键词。
 _JUNK_DIR_RE = re.compile(
     r"(?i)^\s*(新建文件夹|新建目录|未命名文件夹|未命名|new\s*folder|untitled(\s*folder)?)\s*$"
 )
@@ -100,13 +99,11 @@ EP_TOLERANCE = 3
 
 
 def _trim_latin_runs(text: str) -> str:
-    """处理中英混排的目录名：含 ≥2 个中文字符时只保留中文与数字（中文优先），
-    否则保留原文并截断过长的拉丁片段。
-    """
+    """清洗中英混排目录名：含 ≥2 个中文字符时中文优先，否则截断过长拉丁片段。"""
     has_cjk = len(re.findall(r"[\u4e00-\u9fff]", text)) >= 2
     if has_cjk:
-        # 整串拉丁内容只有一个词时保留：单个词通常是作品名的一部分
-        # （如「机动战士高达 GQuuuuuuX」），多词才是罗马音副标题。
+        # 单个拉丁词通常是作品名的一部分（如「机动战士高达 GQuuuuuuX」），
+        # 多词才是罗马音副标题。
         latin_words = _LATIN_WORD_RE.findall(text)
         lone_latin = latin_words[0] if len(latin_words) == 1 else ""
         # 保留开头的短拉丁词（Re：从零开始、86 -不存在的战区-），中间/结尾的碎片丢弃
@@ -165,7 +162,7 @@ def _trim_latin_runs(text: str) -> str:
 
 
 def _stem_of(name: str) -> str:
-    """取文件名主干，但不把作品名里的斜杠当路径分隔符（Fate/strange Fake）。"""
+    """取文件名主干，但不把作品名里的斜杠当路径分隔符。"""
     if re.search(r"[\\/]", name) and not re.search(r"[\\]", name):
         # 只含正斜杠：首段是盘符或常见目录词才当路径
         first = name.split("/", 1)[0]
@@ -180,25 +177,14 @@ def _stem_of(name: str) -> str:
 
 
 def clean_title(name: str) -> str:
-    """清洗文件夹/文件名，提取搜索关键词。
-
-    顺序关键：先去完整括号块，再处理区间数字，否则会破坏括号配对。
-    """
+    """清洗文件夹/文件名并提取搜索关键词；必须先去掉完整括号块，否则区间数字处理会破坏括号配对。"""
     s = _stem_of(name)
 
-    # ① 去掉噪声括号块；括号内是作品名时只去括号
     s = _strip_bracket_blocks(s)
-
-    # ② 符号归一化为空格
     s = _SYMBOL_SEP_RE.sub(" ", s)
-
-    # ③ 去掉裸集数区间
     s = _EP_RANGE_RE.sub(" ", s)
-    # ④ 去掉孤立四位数
     s = _STANDALONE_NUM_RE.sub(" ", s)
-    # ⑤ 中英混排处理（中文优先）
     s = _trim_latin_runs(s)
-    # ⑥ 收尾清理分隔符与空白
     s = re.sub(r"\s*[-~～]\s*$", "", s)
     s = re.sub(r"^\s*[-~～]\s*", "", s)
     s = re.sub(r"\s+", " ", s).strip(" -_.·・,，")
@@ -321,10 +307,10 @@ _WORD_KINDS = ("menu", "making", "trailer", "preview", "teaser", "interview")
 
 
 def extract_extra_index(name: str) -> Optional[str]:
-    """从文件名提取附加内容显示标签（如 SP01 / OVA2 / NCOP3）；不是附加内容返回 None。
+    """从文件名提取附加内容显示标签（如 SP01 / OVA2 / Menu），非附加内容返回 None。
 
-    无序号时返回光秃关键词，由调用方按出现顺序补号。
-    大小写按惯例归一：缩写全大写（SP/OVA），单词型首字母大写（Menu/Making）。
+    Returns:
+        标签（缩写全大写、单词型首字母大写）；无序号时只返回裸关键词。
     """
     stem = Path(name).stem
     m = _EXTRA_RE.search(stem)
@@ -344,11 +330,7 @@ def extract_extra_index(name: str) -> Optional[str]:
 
 
 def extra_sort_index(label: str, pos: int, main_max: float) -> float:
-    """附加内容的排序用数值：排在正片之后（main_max + 1000 + pos）。
-
-    用 pos 而非标签序号：不同类型间序号会重复（SP1 与 OVA1）；
-    加 1000 偏置给正片留余量。
-    """
+    """返回附加内容的排序值，排在正片之后；用 pos 而非标签序号避免 SP1/OVA1 撞号。"""
     return main_max + 1000 + pos
 
 
@@ -361,50 +343,43 @@ def is_extra_file(name: str) -> bool:
 def extract_ep_candidates(name: str) -> list[float]:
     """从文件名提取全部集数候选，按可信度从高到低排列。
 
-    调用方拿候选对 Bangumi 官方集数表消歧（_pick_ep_index）；层级：
-    ① 第X话/集/回  ② 附属内容→无候选  ③ EP01/E01  ④ 数字结尾
-    ⑤ 纯数字括号块  ⑤′ 双集号 [01_73]  ⑤″ 分隔符后集号  ⑥ 其余独立数字
+    层级：第X话/集/回 > EP01/E01 > 数字结尾 > 纯数字括号块/双集号 >
+    分隔符后集号 > 独立数字；附属内容直接返回空列表。
     """
     stem = Path(name).stem
     cands: list[float] = []
 
-    # ① 明确的「第 X 话/集/回」写法，可信度最高，直接定案
+    # 第X话/集/回可信度最高，直接定案
     m = _EP_CN_RE.search(stem)
     if m:
         return [float(m.group(1))]
 
-    # ② 附属内容不参与编号，避免占掉 max_idx
     if is_extra_file(stem):
         return []
 
-    # ③ EP01 / E01
     m = _EP_EN_RE.search(stem)
     if m:
         return [float(m.group(1))]
 
-    # ④ 数字结尾（含整名就是数字的 01.mkv）
     m = _EP_TAIL_RE.search(stem)
     if m:
         cands.append(float(m.group(1)))
 
-    # ⑤ 纯数字括号块；在"数字结尾"之后、"独立数字"之前，超上限的跳过
     for m in _EP_BRACKET_RE.finditer(stem):
         val = float(m.group(1))
         if val <= _EP_BRACKET_MAX:
             cands.append(val)
 
-    # ⑤′ 双集号两个号都收，由官方集数表挑
     for m in _EP_BRACKET_PAIR_RE.finditer(stem):
         for g in (1, 2):
             val = float(m.group(g))
             if val <= _EP_BRACKET_MAX:
                 cands.append(val)
 
-    # ⑤″ 分隔符后的集号提到 ⑥ 之前，否则季号（Nouka 2）会排在真集号（- 01）前
+    # 分隔符后的集号必须排在独立数字之前，否则季号（Nouka 2）会排在真集号（- 01）前
     for m in _EP_SEP_RE.finditer(stem):
         cands.append(float(m.group(1)))
 
-    # ⑥ 其余独立数字兜底，但排除 Season 2 / S2 / 第2季 里的季数
     for m in _EP_MID_RE.finditer(stem):
         before = stem[:m.start()]
         after = stem[m.end():]
@@ -440,10 +415,10 @@ def _align_by_order(
     ep_map: dict[float, dict],
     number_matched: bool,
 ) -> tuple[list[tuple[float, Path]], bool]:
-    """官方集数与本地序号完全对不上但数量一致时，按顺序配对并改用官方序号。
+    """官方集数与本地序号全不匹配但数量一致时，按顺序配对并改用官方序号。
 
-    条件：有官方集数表、数量相等、按号一个都没命中（部分命中说明只是少数 SP 例外）。
-    返回 (配对后列表, 是否发生按顺序配对)。
+    Returns:
+        (配对后的列表, 是否发生按顺序配对)；部分命中（少数 SP 例外）不触发。
     """
     if not ep_map or number_matched:
         return main_videos, False
@@ -457,24 +432,16 @@ def _align_by_order(
 
 
 def is_season_like(name: str, season_mode: str = "cn") -> bool:
-    """目录名是否「像季数/篇章」而非系列名。
-
-    用于判断下探时该继承父级系列名，还是把当前目录当作新系列。
-    例：「第二季」「剧场版 蕾塞篇」→ True；「无职转生」「Fate」→ False
-    """
+    """判断目录名是否像季数/篇章而非系列名（决定下探时是否继承父级系列名）。"""
     cleaned = clean_title(name)
     if not cleaned:
         return True
-    # 含季数标记
     if extract_season(cleaned, season_mode) is not None:
         return True
-    # 剧场版/篇章类
     if is_movie_like(cleaned):
         return True
-    # 纯编号/集数（如「01-12」「全12话」）
     if re.fullmatch(r"[\d\-~\s]+[话集]?", cleaned):
         return True
-    # 「XX篇」「XX编」「XX章」结尾
     if re.search(r"[篇编章]$", cleaned) and len(cleaned) <= 12:
         return True
     return False
@@ -537,6 +504,8 @@ class ScanWorker(NamedThread):
     failed = Signal(str)
     # 某条目的联网匹配失败：(名称, 原因摘要)；与 failed 区分（扫描本身没挂）
     match_failed = Signal(str, str)
+    # 匹配失败但已有 Bangumi 匹配被保留：(名称, 原因)；不计入待确认
+    match_kept = Signal(str, str)
     # 因连续网络失败提前中止：(已处理, 总数, 原因)；剩余条目已按 pending 入库
     aborted = Signal(int, int, str)
     # 某条目被写成待确认：(名称, 原因)；计数走信号而非日志文本
@@ -704,10 +673,10 @@ class ScanWorker(NamedThread):
     def _ancestor_state(
         self, folder: Path
     ) -> tuple[str, str, Optional[int], int]:
-        """单条目重扫：复算从媒体库根到 folder 父级的传递状态。
+        """单条目重扫时复算从媒体库根到 folder 父级的传递状态。
 
-        返回 (series_name, title_hint, season_hint, depth)；folder 不在任何媒体库下时
-        退回旧行为（目录名像季数就用父目录名当系列名）。
+        Returns:
+            (series_name, title_hint, season_hint, depth)；不在媒体库下时退回旧行为。
         """
         for root in self.library_paths:
             try:
@@ -739,10 +708,7 @@ class ScanWorker(NamedThread):
         title_hint: str = "",
         season_hint: Optional[int] = None,
     ) -> Iterable[ScanCandidate]:
-        """递归下探：只在叶子目录产出条目。
-
-        title_hint / season_hint 由上层传入，叶子目录名说不出信息时兜底。
-        """
+        """递归下探，只在叶子目录产出条目；title_hint / season_hint 在上层说不清信息时兜底。"""
         if depth > MAX_DEPTH or is_noise_dir(directory.name):
             return
 
@@ -815,31 +781,27 @@ class ScanWorker(NamedThread):
     ) -> tuple[list[str], list[str]]:
         """生成多候选搜索关键词。
 
-        返回 `(具体候选, 兜底候选)` —— 两者是**分开搜索**的：
-        兜底候选（裸系列名）只在具体候选全军覆没时才会被用到，
-        见 `ScanCandidate.fallback_keywords` 与 `_process`。
+        Returns:
+            (具体候选, 兜底候选)；兜底候选（裸系列名）仅在具体候选全未命中时才用。
         """
         current = clean_title(directory.name)
         if is_junk_dir(directory.name):
-            # 占位目录名（「新建文件夹」）不携带作品信息，绝不能进关键词。
-            # 正常不会走到这里（_walk 已把这类目录并入父层），留着兜底。
+            # 占位目录名不含作品信息，绝不能进关键词（_walk 已并入父层，这里只是兜底）。
             current = ""
         keywords: list[str] = []
         fallbacks: list[str] = []
         parent = clean_title(series_name) if series_name else ""
 
-        # 打包层（清洗后为空）：从原始目录名里提取可用信息
-        # 例：「[KTXP][Dungeon_..._Familia_Myth_II][01-12][BDRip]」→「Familia Myth II」
+        # 打包层（清洗后为空）：从原始目录名提取可用信息，如
+        # 「[KTXP][Dungeon_..._Familia_Myth_II][01-12]」→「Familia Myth II」
         if not current:
             current = self._extract_from_packed(directory.name)
 
-        # ---- 季数提示（season_hint）：叶子目录名说不出季数时，用目录链上的 ----
         if current and parent and not _CJK_RE.search(current):
             packed = self._packed_season(directory.name)
             if packed and packed != current:
                 keywords.append(f"{parent} {packed}")
 
-        # ---- 季数目录下的「篇章」目录：把季数拼进关键词 ----
         if (season_hint is not None and season_hint >= 2 and parent and current
                 and extract_season(current, self.season_mode) is None
                 and re.search(r"[篇編章]$", current)):
@@ -847,83 +809,42 @@ class ScanWorker(NamedThread):
 
         part = extract_part(directory.name)
         if part is not None:
-            # ---- 篇章目录（「第一部分」/「第二部分」）----
-            #
-            # 目录结构 `<作品>/<季>/<第N部分>/`：「第N部分」本身不是作品名，
-            # 但它和季数一样是**硬条件**（见 matcher.extract_part）。
-            # 关键词要把「季 + 篇章」都写进去，两者缺一不可：
-            #   * 只写「无职转生 第二部分」→ 第一季第2部分和第二季第2部分
-            #     **完全同分**（集数都是 12、名字都带「第2部分」）→ 差距 0 转人工；
-            #   * 只写「无职转生 第一季」→ 分不出前半后半。
-            # 「第一部分/第二部分」自己不能单独当关键词（`_is_season_only`
-            # 会把纯标记的候选剔掉），所以这里直接拼成完整的一段。
+            # 篇章目录（第N部分）是硬条件，关键词必须同时写入「季 + 篇章」：
+            # 只写其一会让不同季同篇章完全同分转人工（见 matcher.extract_part）。
             segs = [f"第{season_hint}季"] if season_hint else []
             segs.append(f"第{part}部分")
             current = " ".join(segs)
         elif season_hint is not None and season_hint >= 2 and not current and parent:
             current = f"第{season_hint}季"
 
-        # ---- 作品名提示（title_hint）：叶子目录名"说不出作品名"时用它 ----
-        #
-        # 触发条件（**故意很窄**，避免给整库引入新候选干扰前二名差距）：
-        #   ① 上层确实传来了一个像作品名的目录名；
-        #   ② 叶子目录名**不含中文**（发布组的罗马音，如
-        #      「[DMG&VCB-Studio] Seishun Buta Yarou wa ...」）或已清洗为空 ——
-        #      含中文时叶子名本身就是作品名，提示只会添乱；
-        #   ③ 它与 current / parent 都不同，否则只是重复。
-        #
-        #  TV + 三部剧场版的叶子目录名都是
-        # 「Seishun Buta Yarou wa …」，且因 MAX_LATIN_RUN 都被截断成同一串
-        # 「Seishun Buta Yarou wa」。三部作品关键词完全一样、又都是垃圾，
-        # 只能靠拼上父级「青春猪头少年」去搜 —— 而父级对同系列的每一部
-        # 都是 60 分，前二名差距 0，**全部转人工**。用中间那层的
-        # 「青春猪头少年不会梦到兔女郎学姐」当关键词则是 100 分精确命中。
+        # 作品名提示（title_hint）：叶子名不含中文或为空、且与 current/parent
+        # 不同时才用，否则同系列剧场版的罗马音目录名会全是更差的候选。
         if (title_hint and not _CJK_RE.search(current)
                 and title_hint not in (current, parent)):
             keywords.append(title_hint)
 
         if parent and current and current not in parent:
-            # ① 父级 + 当前（季数/剧场版最常见）
             keywords.append(f"{parent} {current}")
-            # ② 仅当前（外传/独立作品）
             keywords.append(current)
-            # ③ 仅父级 —— **兜底候选，不进 keywords**（理由见
-            #    ScanCandidate.fallback_keywords 与 _process 的第二遍搜索）。
-            #
-            # （Overlord 四季合并成一个条目）：目录结构是
-            # `Overlord/S1`、`S2`、`S3`、`S4`，四季各自生成
-            # 「Overlord S1」…「Overlord S4」。而 Bangumi 上第一季标题就叫
-            # 「OVERLORD」（无季数标记）、集数又同为 13 —— 裸父级让它对
-            # 四个季度都拿最高分，四季全部匹配到第一季，再按 bangumi_id
-            # 合并成一个 subject（详情页集数重复 1,1,1,1,2,2…）。
-            #
-            # 判据：`current` 是纯季数标记时（S3 / 第二季 / III…），
-            # 裸父级候选**没有任何区分四季的能力**，留着只会制造撞车。
-            # 真正的兜底作用由 ① 的「父级 + 季数」承担 —— 它搜不到时
-            # 说明该季在 Bangumi 上确实没有独立条目，那也该转人工确认，
-            # 而不是悄悄归到第一季。
+            # 裸父级只作兜底候选、不进 keywords：它分化不了各季（Overlord/S1~S4
+            # 会全匹配到第一季并按 bangumi_id 合并）；纯季数标记时连兜底都不给。
             if not self._is_season_only(current):
                 fallbacks.append(parent)
         elif parent:
-            # 叶子什么都没说出来（打包层/季数提示也救不回来）→ 裸父级就是
-            # 我们唯一的关键词，只能放在具体候选里（放兜底等于没有候选）。
+            # 叶子说不出信息 → 裸父级是唯一关键词，只能进具体候选。
             keywords.append(parent)
-            # 打包层提取出的信息若与父级不同，补一个「父级 + 提取值」
             if current and current not in parent:
                 keywords.insert(0, f"{parent} {current}")
         elif current:
             keywords.append(current)
 
-        # 去重保序，并剔除「无效候选」
+        # 去重保序，并剔除只剩季数的无效候选（搜索它会召来大量无关作品）。
         seen: set[str] = set()
         out: list[str] = []
         for k in keywords:
             k = re.sub(r"\s+", " ", k).strip()
             if not k or k in seen:
                 continue
-            # 无效候选：清洗后只剩季数标记（如「第二季」「S1」）
-            # 搜索这类关键词会召来大量无关作品（「第一季」→ 我叫MT/遮天/开心宝贝…），
-            # 且它们靠"名称包含季数"就能拿到 60 分，反而干扰正确条目。
             if self._is_season_only(k):
                 log.debug("丢弃无效候选关键词（仅季数）: %s", k)
                 continue
@@ -937,17 +858,10 @@ class ScanWorker(NamedThread):
         return out, fallbacks
 
     def _is_season_only(self, text: str) -> bool:
-        """判断关键词是否**不含任何作品名信息**（只剩季数/通用词）。
+        """判断关键词是否不含任何作品名信息（只剩季数标记或通用词）。
 
-        两种情况都要丢掉：
-          ① 只剩季数标记（「第二季」「S1」）；
-          ② 只剩**通用词**（「Season」「剧场版」「Movie」）。
-             这类词是"季数/形态"的说法，不是作品名 —— 拿它去搜
-             「Season」会返回「Futurama Season 6」（英文名里含 season）
-             并凭 60+30+20=110 分**赢过正确条目**，把「轻音少女 Season 2」
-             匹配成了飞出个未来；「剧场版」则会给空之境界各章一堆 110。
-             **必须带数字才算数**（Season 3 / S1 / Part 2），
-             否则一律丢弃（注意「剧场版 蕾塞篇」这类含作品名的照常保留）。
+        通用词必须带数字才算有效（Season 3 / S1 / Part 2），
+        否则「Season」会凭名称含 season 拿高分赢过正确条目。
         """
         stripped = _SEASON_ONLY_RE.sub(" ", text)
         stripped = re.sub(r"[\s\-_·・:：,，]+", "", stripped)
@@ -957,12 +871,7 @@ class ScanWorker(NamedThread):
 
     @staticmethod
     def _packed_season(raw_name: str) -> str:
-        """只取「明确的季数标记」，归一成「第X季」；取不到返回空串。
-
-        与 `_extract_from_packed` 的区别：后者还会兜底去方括号里挑一段
-        "像副标题"的拉丁文（那是"目录名什么都说不出来"时的最后一招），
-        这里只要季数 —— 用于**发布组目录名里的季数**，见 _build_keywords。
-        """
+        """取目录名里明确的季数标记并归一成「第X季」，取不到返回空串。"""
         season = extract_season(raw_name, "all")
         if season is None:
             return ""
@@ -971,14 +880,7 @@ class ScanWorker(NamedThread):
 
     @staticmethod
     def _extract_from_packed(raw_name: str) -> str:
-        """从「打包层」目录名提取可用的季数/篇章信息。
-
-        「[KTXP][Dungeon_..._Familia_Myth_II][01-12][BDRip][HEVC]」
-            → 「Familia Myth II」→ 归一为「第二季」
-        「[KissSub][... S4][00-11][1080P]」
-            → 「第四季」
-        提取不到则返回空串。
-        """
+        """从打包层目录名提取可用的季数/篇章信息，提取不到返回空串。"""
         # 优先：识别明确的季数标记（S4 / 2nd Season / 第X季 / II）
         season_word = ScanWorker._packed_season(raw_name)
         if season_word:
@@ -1002,15 +904,11 @@ class ScanWorker(NamedThread):
 
     # ========== 二、匹配与入库 ==========
     def _process(self, cand: ScanCandidate) -> None:
+        """处理单个候选：匹配 Bangumi 并写入条目与集数。"""
         local_ep_count = len(cand.video_files)
 
-        # **单条重扫时保住 series_name**：只有这一个目录做候选时，
-        # `_walk` 无从得知它属于哪个系列 —— 系列名是**上层目录名**给的，
-        # 单扫没有上层。于是 cand.series_name 为空，而 upsert_* 会把空串原样
-        # 写回去，详情页的「同系列」整行随之消失。
-        #
-        # 库里本来就有值，没理由被一次重扫抹掉 —— 补回来即可。全量扫描时
-        # cand.series_name 来自目录结构，不会走到这里。
+        # 单条重扫没有上层目录可推系列名，cand.series_name 为空时会把库里的值
+        # 抹掉（详情页「同系列」整行消失），所以先补回原值。
         if not cand.series_name:
             try:
                 prev = self.db.find_subject_by_folder(str(cand.folder_path))
@@ -1019,9 +917,8 @@ class ScanWorker(NamedThread):
             if prev is not None and (prev.series_name or "").strip():
                 cand.series_name = prev.series_name.strip()
 
-        # 不匹配 Bangumi 的路径（Bangumi 已关闭 / 添加动漫主动不匹配）：
-        # 完全不联网。已有匹配结果的条目**只更新本地集数**，保留原条目名、
-        # 封面、bangumi_id 等元数据；新条目才按纯本地条目入库。
+        # 不匹配 Bangumi：完全不联网。已有匹配只更新本地集数并保留元数据，
+        # 新条目才按纯本地条目入库。
         if self.no_match:
             existing = None
             try:
@@ -1034,8 +931,7 @@ class ScanWorker(NamedThread):
                     f"  ✓ 已加入（保留原有匹配）：{existing.name_cn or existing.name or cand.display_name}")
                 self._fill_episodes(int(existing.id), None, cand)
                 return
-            # 未匹配过的新条目：`upsert_local_subject` 按 folder_path 判重、
-            # bangumi_id 写 NULL，状态 manual（不弹 pending 待办提示）。
+            # 新条目：按 folder_path 判重、bangumi_id 写 NULL、状态 manual（不弹待办）。
             subject_id = self.db.upsert_local_subject(
                 folder_path=str(cand.folder_path),
                 display_name=cand.display_name,
@@ -1049,14 +945,8 @@ class ScanWorker(NamedThread):
 
         result = self.matcher.search_best(cand.keywords, local_ep_count)
 
-        # 第二遍：具体候选都没匹配上时，才用裸系列名兜底。
-        #
-        # **必须只有"一个都没匹配上"时才走这里**：裸系列名对同系列每一部
-        # 都近乎同分，一旦参与第一遍竞争，它就会把**第一季**的精确命中
-        # 顶到最高分，反过来压掉具体候选的正确结果（咒术回战 死灭回游 →
-        # 被并进第一季；KONOSUBA 红传说 → 被并进正传）。只有当具体候选
-        # 什么都搜不到（Bangumi 上确实没有这一部的独立条目）时，退回
-        # 「至少归到这一系列」才是合理的。
+        # 第二遍仅在具体候选全未命中时才用裸系列名兜底：它参与第一遍会
+        # 压掉具体候选的正确结果（如续作被并进第一季）。
         if (result.subject is None and not result.network_failed
                 and cand.fallback_keywords):
             fb = self.matcher.search_best(cand.fallback_keywords, local_ep_count)
@@ -1066,50 +956,37 @@ class ScanWorker(NamedThread):
                 result = fb
 
         if result.subject is None:
-            # **网络/接口失败与"确实没匹配项"要分开**：
-            # 前者是"这次没联网成功"，条目其实没问题，用户需要知道
-            # "是网络的原因"并重试；后者才需要人工去挑条目。
-            # 单发一个 matchFailed 信号，让界面能弹一条带原因的提示
-            # （而不是让用户在一长串 urllib3 重试日志里自己找线索）。
+            # 网络/接口失败与「确实没匹配项」要分开：前者可重试，后者需人工挑选。
             if result.network_failed:
                 self._network_fail_streak += 1
                 self.log_message.emit(
                     f"  ⚠ 联网匹配失败：{result.network_error or '网络不通'}")
-                self.match_failed.emit(
-                    cand.display_name,
-                    result.network_error or "网络不通")
             else:
-                # 网络是通的（只是没找到合适的条目），不算断网征兆
                 self._network_fail_streak = 0
                 self.log_message.emit(f"  待手动确认：{result.reason}")
-            self._write_pending(cand, reason=result.reason)
-            # **计数走信号、不走日志文本**（见 item_pending 的说明）：
-            # 上面两条日志文案不同，靠文本匹配会漏掉网络失败那一类。
-            self.item_pending.emit(cand.display_name, result.reason)
+            created_pending = self._write_pending(cand, reason=result.reason)
+            # 已有匹配被保留时不算待确认，否则汇总会出现"已匹配 + 待确认"的矛盾计数
+            if created_pending:
+                if result.network_failed:
+                    self.match_failed.emit(
+                        cand.display_name,
+                        result.network_error or "网络不通")
+                # 计数走信号而非日志文本：上面两条日志文案不同，文本匹配会漏。
+                self.item_pending.emit(cand.display_name, result.reason)
             return
 
-        # 匹配上了 = 网络通畅，断网计数归零
         self._network_fail_streak = 0
         subj = result.subject
         bangumi_id = subj["id"]
 
-        # manual 记录保护：**用户手动指定过 Bangumi 条目**的不覆盖。
-        #
-        # 判据是「match_state='manual' 且 bangumi_id 非空」—— 见
-        # Database.find_manual_subject_by_folder 的说明。未匹配的纯本地
-        # 条目（「添加动漫」时没匹配）虽然也是 manual，却没有可保护的
-        # 用户选择，而它恰恰最需要靠重扫补上数据：用户反馈"手动添加过、
-        # 没拉取数据的动漫，重新扫描被跳过，只能删掉重加"。
-        # 这类条目这里继续往下走正常匹配流程，匹配成功后由 upsert_subject
-        # **就地升级**那一行（不会出现同目录两条）。
+        # manual 且 bangumi_id 非空才保护（见 find_manual_subject_by_folder）；
+        # 未匹配的纯本地条目继续正常匹配，成功后由 upsert_subject 就地升级。
         manual = self.db.find_manual_subject_by_folder(str(cand.folder_path))
         if manual is not None:
             self.log_message.emit(
                 f"  跳过：该目录已有手动匹配（{manual.name_cn or manual.name}）"
             )
-            # 回填集数要用**用户指定的那个** bangumi_id，不能用本次自动匹配
-            # 的结果：两者常常不同（自动匹配不准正是用户手动指定的原因），
-            # 拿自动匹配的条目去回填，会把集数标题/集 ID 写成另一部番的。
+            # 回填必须用用户指定的 bangumi_id，不能用本次自动匹配结果（两者常不同）。
             self._fill_episodes(manual.id, manual.bangumi_id, cand)
             return
 
@@ -1136,27 +1013,19 @@ class ScanWorker(NamedThread):
             total_eps=total_eps,
             folder_path=str(cand.folder_path),
             series_name=cand.series_name,
-            # 顺路存 infobox 别名（就在本次搜索响应里，零额外请求）。
-            # 用途：本地按别名搜已入库条目（匹配阶段用的是内存里的那份，
-            # 见 matcher.score_subject，与此列无关）。
+            # 顺路存 infobox 别名（零额外请求），供本地按别名搜索已入库条目。
             aliases=self.db.aliases_from_subject(subj),
-            # 顺路存**动画制作公司**：优先用搜索响应里的 infobox（零额外请求），
-            # 它没有这一行时才补一个 /persons 请求。海报墙的"制作公司"
-            # 筛选栏靠它，写一次就永久在库里，之后不再请求。
+            # 顺路存制作公司：优先取搜索响应的 infobox，缺了才补 /persons 请求；
+            # 海报墙「制作公司」筛选栏依赖它。
             studio=self.api.studio_for(subj, bangumi_id),
-            # 评分与首播日期（v16）：**同样是搜索响应里白给的**
-            # （`rating.score` / `date`），零额外请求。
-            # 海报墙的「按评分 / 按日期」排序靠它们。
-            # 取不到写 None / 空串 → 排序时按"缺值排最后"处理。
+            # 评分与首播日期直接来自搜索响应，供海报墙排序；缺值写空，排序排最后。
             score=extract_score(subj),
             air_date=extract_air_date(subj),
-            # Bangumi 站内排名（v17）：「按评分」排序的主依据 ——
-            # 评分只有一位小数、同分太多，靠排名才能排出与官网一致的顺序
+            # 站内排名：评分只有一位小数、同分多，它是「按评分」排序的主依据。
             rank=extract_rank(subj),
             match_state="auto",
         )
-        # 顺路存接口前 10 个 tag（就在本次搜索响应里，零额外请求）。
-        # 失败不阻塞扫描 —— tag 是展示性数据，丢了可手动重取。
+        # 顺路存前 10 个 tag（零额外请求）；失败不阻塞扫描。
         try:
             self.db.replace_subject_tags(subject_id, self.db.tags_from_subject(subj))
         except Exception as e:
@@ -1166,16 +1035,13 @@ class ScanWorker(NamedThread):
         self.item_matched.emit(subject_id, name_cn)
         self._fill_episodes(subject_id, bangumi_id, cand)
 
-    def _write_pending(self, cand: ScanCandidate, reason: str) -> None:
-        """匹配失败：写入占位条目，状态 pending，等待用户手动指定。
+    def _write_pending(self, cand: ScanCandidate, reason: str) -> bool:
+        """匹配失败时写入待确认条目；已有 Bangumi 匹配则保留原条目并返回 False。
 
-        **已有 Bangumi 匹配的条目不降级**：下载完新集自动扫描时，如果
-        代理没开/网络断了，搜索必然失败。以前这里会把一条已经匹配好的
-        番改成 `pending`、把名字覆盖成目录名，再让 `_fill_episodes` 以
-        `bangumi_id=None` 重写全部集数 —— 集标题全变成文件名、
-        `bangumi_ep_id` 被抹掉。断网是临时状态，不该销毁上一次成功
-        匹配的结果；保留原条目，只把新下载的文件补进集数列表即可
-        （新文件先显示文件名，下次联网重扫自动回填）。
+        断网是临时状态，不降级已有匹配：保留名称与 bangumi_ep_id，只补入新文件。
+
+        Returns:
+            是否新建了待确认条目。
         """
         try:
             existing = self.db.find_subject_by_folder(str(cand.folder_path))
@@ -1186,13 +1052,14 @@ class ScanWorker(NamedThread):
             log.info("匹配失败（%s），保留原有 Bangumi 匹配：%s",
                      reason, cand.folder_path)
             self.created_subject_ids.append(int(existing.id))
-            # 计入"已匹配"：库里这一条本来就是匹配好的，不该在全量扫描的
-            # 汇总里既不算匹配、也不算待确认（会报成"匹配 0，待确认 0"）。
+            self.match_kept.emit(
+                existing.name_cn or existing.name or cand.display_name, reason)
+            # 计入已匹配，避免汇总里既不算匹配也不算待确认。
             self.item_matched.emit(
                 int(existing.id),
                 existing.name_cn or existing.name or cand.display_name)
             self._fill_episodes(int(existing.id), int(existing.bangumi_id), cand)
-            return
+            return False
 
         try:
             subject_id = self.db.upsert_pending_subject(
@@ -1201,16 +1068,14 @@ class ScanWorker(NamedThread):
                 series_name=cand.series_name,
             )
             log.info("待手动确认 %s：%s", cand.folder_path, reason)
-            # **待确认条目也要记进 created_subject_ids**：
-            # 漏了这一步时，「添加动漫」遇到网络失败会走到
-            # `_on_ok` 里"没有产生任何条目"的分支 —— 于是弹一句
-            # "该目录下没有找到可入库的视频"，**并且不跳详情页**；
-            # 可实际上条目已经以 pending 状态写进库了（用户看到的是
-            # "提示说没加成功、但海报墙上多了一张待确认卡片"）。
+            # 待确认条目也要记入 created_subject_ids，否则「添加动漫」会误报
+            # 「没有找到可入库的视频」且不跳详情页。
             self.created_subject_ids.append(subject_id)
             self._fill_episodes(subject_id, None, cand)
         except Exception as e:
             log.warning("写入待确认条目失败 %s: %s", cand.folder_path, e)
+            return False
+        return True
 
     def _fill_episodes(
         self,
@@ -1220,10 +1085,8 @@ class ScanWorker(NamedThread):
     ) -> None:
         """写入该条目的集数记录。"""
         bgm_eps: list[dict] = []
-        # 官方集数表是否**成功取到**（与"取到了但是空表"不同）：
-        # 只有失败时才允许沿用库里已有的集标题 / bangumi_ep_id，见下面的
-        # `_title_and_ep_id`。用 `bgm_eps` 是否为空当判据是不行的 ——
-        # 接口正常返回空表时，说明 Bangumi 那边确实没有集数据。
+        # 官方集数表是否成功取到（区别于「取到但为空表」）：只有失败时才
+        # 沿用库里已有标题与 bangumi_ep_id。
         eps_fetch_ok = False
         if bangumi_id:
             # 优先用 Bangumi 正名（比本地目录名更准确），未匹配到则退回本地展示名
@@ -1233,13 +1096,8 @@ class ScanWorker(NamedThread):
                 eps_fetch_ok = True
             except BangumiError:
                 pass
-        # 官方集数表：键 = 官方序号（sort 优先、ep 兜底），值 = 接口集对象。
-        # 用途有二：① 集标题回填（name_cn / name）；② `_pick_ep_index`
-        # 的候选消歧 —— 文件名里有多个疑似集号时（如标题带数字的
-        # 「86—Eitisnikkusu— [01v2]」），能对上官方集数的那个才是真集号。
-        #
-        # 键统一转成 float：本地解析出的是 float，而接口 JSON 的 sort 可能
-        # 是 int 或个别情况下的字符串，不转会静默查不到（并且不报错）。
+        # 官方集数表：键为官方序号（sort 优先、ep 兜底），用于标题回填与
+        # _pick_ep_index 候选消歧；统一转 float 避免 int/str 静默查不到。
         ep_map: dict[float, dict] = {}
         for e in bgm_eps:
             try:
@@ -1248,14 +1106,8 @@ class ScanWorker(NamedThread):
                 continue
             ep_map.setdefault(key, e)
 
-        # 已有集数记录（按文件路径索引）。
-        #
-        # **为什么要它**：本次扫描没取到官方集数表时（没匹配 / 断网 /
-        # 代理没开），下面原来一律写 `title = 文件名`、`bangumi_ep_id =
-        # None`，而 `upsert_episode` 是 `ON CONFLICT(file_path) DO UPDATE`
-        # ——于是**一次失败的自动重扫**就把上次匹配好的集标题全换成
-        # 文件名、把 bangumi_ep_id 抹掉（补传要依赖它）。断网是临时状态，
-        # 不该销毁上一次成功匹配的结果。
+        # 已有集数记录（按文件路径索引）：取不到官方集数表时沿用它，
+        # 否则一次失败重扫会把集标题换成文件名并抹掉 bangumi_ep_id。
         prev_by_path: dict[str, Episode] = {}
         if not eps_fetch_ok:
             try:
@@ -1267,12 +1119,7 @@ class ScanWorker(NamedThread):
                 log.warning("读取已有集数失败 subject_id=%s: %s", subject_id, e)
 
         def _title_and_ep_id(bgm: dict, path: Path) -> tuple[Optional[int], str]:
-            """本集该写的 `(bangumi_ep_id, 标题)`。
-
-            有官方数据 → 一律用官方的（重匹配、官方改名都能刷新）；
-            没有官方数据 → 沿用库里该文件原有的标题与集 ID（若有），
-            最后才退回文件名。
-            """
+            """返回本集应写入的 (bangumi_ep_id, 标题)：有官方数据用官方，否则沿用库里旧值，最后退回文件名。"""
             if not (bgm.get("id") or bgm.get("name_cn") or bgm.get("name")):
                 prev = prev_by_path.get(str(path))
                 if prev is not None and prev.title:
@@ -1280,37 +1127,22 @@ class ScanWorker(NamedThread):
             return bgm.get("id"), (bgm.get("name_cn")
                                    or bgm.get("name") or path.stem)
 
-        # 四类文件：
-        #   main   —— 正片（有明确集数序号）
-        #   extras —— 附加内容（SP/OVA/NCOP/特典…），带自己的显示标签，
-        #             序号排在正片之后
-        #   extra  —— 未能识别为附加内容、但明显不是正片的（顺延兜底）
-        #   plain  —— 既非正片又非附属（无法识别集数的视频），序号顺延在最后
+        # 四类文件：main 正片 / extras 已识别附加内容（序号排在正片后）/
+        # extra 疑似附属兜底 / plain 无法识别集数（顺延在最后）。
         main_videos: list[tuple[float, Path]] = []
         extras_videos: list[tuple[str, Path]] = []      # (显示标签, 文件)
         extra_videos: list[tuple[str, Path]] = []
         plain_videos: list[tuple[str, Path]] = []
         number_matched = False    # 是否有文件按号命中了官方集数表
         for v in cand.video_files:
-            # ⓪ 附加内容整体关闭（设置页「附加内容显示」）：**直接跳过该文件**。
-            #
-            # 必须早于下面所有分支：不能识别成附加内容（①），也不能落到
-            # 「不是正片但像附属」的兜底桶（②）—— 那些兜底同样会把文件
-            # 写进集数列表（只是换个编号），而这里的语义是"完全不要"。
-            #
-            # 代价：这些文件的历史播放记录会因收尾的 prune 一起清理
-            # （重扫时该 subject 下只有本次写入的行存活）。这是"开关关掉
-            # 后集数列表里不再出现任何附加内容"的必然结果。
+            # 附加内容整体关闭：直接跳过文件（不识别也不进兜底桶）；
+            # 这些文件的历史播放记录会随收尾 prune 一并清理。
             if not self.extra_show:
                 if extract_extra_index(v.name) is not None:
                     continue
                 if is_extra_file(v.name):
                     continue
-            # ① 附加内容优先判定：**必须在正片解析之前**
-            #
-            # 原因：`extract_ep_candidates` 对「...SP05...」会命中内部数字
-            # （SP05 里的 05），若先走正片分支，SP 会被当成第 5 集，
-            # 与真正的第 5 集撞号。
+            # 附加内容必须在正片解析之前判定，否则 SP05 里的 05 会被当成第 5 集撞号。
             label = (extract_extra_index(v.name)
                      if self.extra_numbering else None)
             if label is not None:
@@ -1326,27 +1158,8 @@ class ScanWorker(NamedThread):
             else:
                 plain_videos.append((v.stem, v))
 
-        # ---- 「单文件剧场版」：认作官方第 1 集 ----
-        #
-        # 剧场版的目录里通常就一个视频，文件名是发布组编的，例如
-        #   「[Airota][Kono Subarashii Sekai ni Shukufuku wo! Kurenaidensetsu]
-        #     [Movie][BDRip 1080p AAC AC3][...].mkv」
-        # 里面**没有任何集号** → 落进 plain 兜底桶 → 详情页显示成「0.5」
-        # 加一整行文件名。
-        #
-        # 可这时官方条目**就只对应一集**（剧场版在 Bangumi 上就是"一集"），
-        # 本地也就这一个视频，一一对应没有任何歧义。直接认作官方那一集，
-        # 标题与 bangumi_ep_id 走正常回填路径，页面显示的就是条目名本身。
-        #
-        # 条件：整个目录**没有别的正片、也没有无法归类的视频**，只有这一个
-        # plain 文件。v16 放宽了"带附加内容不算"的限制（路人女主 Fine
-        # 的目录 = 本体 + Menu-A/B + 舞台挨拶 + PV + WEB予告，旧条件要求
-        # "整个目录只有一个视频"于是失效，本体落进顺延桶显示成「2」，
-        # 而真正的第 1 集位置被 Menu-A 占了）—— 已被识别为附加内容的
-        # （extras_videos，带 SP/Menu/PV 标签的那些）不再妨碍本体的判定：
-        # 它们已经明确不是正片，剩下的唯一 plain 文件就是本体。
-        # 无法归类的（extra_videos）仍然一票否决：那种目录连"哪个是正片"
-        # 都说不准，宁可维持旧行为。
+        # 单文件剧场版：只有 1 个 plain 且无正片/无法归类项时认作官方第 1 集
+        # （附加内容不妨碍，extra 仍一票否决），并记为已按号命中以避免误报 ep_align。
         if (len(plain_videos) == 1 and not main_videos
                 and not extra_videos and bgm_eps):
             official: list[dict] = []
@@ -1365,27 +1178,12 @@ class ScanWorker(NamedThread):
             if key is not None:
                 main_videos = [(key, plain_videos[0][1])]
                 plain_videos = []
-                # 认作"已按号命中"：否则收尾的 _align_by_order 会把这一条
-                # 也当成"按顺序猜的"，给它打上 ep_align 标记，详情页平白
-                # 弹一条「集数对应可能不准确」的黄提示。
+                # 记为已按号命中，否则 _align_by_order 会误打 ep_align 标记。
                 number_matched = True
 
         main_videos.sort(key=lambda x: x[0])
-        # ---- 附加内容：先补号、再排序 ----
-        #
-        # **顺序不能反**：先排序的话，无序号项的排序键只能
-        # 取一个哨兵值（如 -1），会排到同类的最前面 —— 补号后变成
-        # `SP4` 却排在 `SP01` 前面，列表看起来是乱的。
-        #
-        # 补号规则：**按关键词分组**（`[SP][SP]` → SP1/SP2；
-        # `[NCOP][SP]` → NCOP1/SP1），从 1 开始往上找第一个空位，
-        # 避免不同类互相占号，也避免与已有的 `SP01`/`SP02` 撞车。
-        #
-        # **"已有编号"包括尾部字母**（v16）：`Menu-A`/`Menu-B` 的 -A/-B 就是
-        # 它自己的序号（发布组的碟片分卷写法），必须原样保留 —— 若只认数字，
-        # 会被当成"无序号"补号成 Menu1/Menu2，文件名里的 -A/-B 信息就丢了。
-        # 字母尾巴要求前面有分隔符：`Making` 本身以字母结尾，若不要求分隔符
-        # 会被当成"尾部字母序号 g"而永远跳过补号。
+        # 补号必须在排序之前，且按关键词分组从 1 找空位（避免 SP/OVA 互相占号）；
+        # "已有编号"含尾部字母（Menu-A/B），字母前须有分隔符以免 Making 被误判。
         if extras_videos:
             used_by_kind: dict[str, set[int]] = {}
             for label, _ in extras_videos:
@@ -1406,11 +1204,9 @@ class ScanWorker(NamedThread):
                 filled_extras.append((f"{label}{n}", v))
             extras_videos = filled_extras
 
-        # 排序：按（关键词, 序号）—— 先按类型分组（NCOP…、OVA…、SP…），
-        # 同类型内按序号升序。**不能只按序号排**：不同类型会互相交错
-        # （NCOP1/NCOP2/SP01/SP02… 混着显示很难读）。
-        # 尾部是字母的（Menu-A < Menu-B）按字母位次折算成数参与排序。
+        # 排序按（关键词, 序号）分组，避免不同类型交错；字母尾巴折算位次参与排序。
         def _extras_sort_key(item: tuple[str, Path]) -> tuple[str, float]:
+            """附加内容排序键：按（关键词, 序号/字母位次）。"""
             label, _ = item
             m = re.search(r"(\d+|[\-_\s][A-Za-z])$", label)
             if not m:
@@ -1423,11 +1219,8 @@ class ScanWorker(NamedThread):
             return (label[:m.start()], num)
 
         extras_videos.sort(key=_extras_sort_key)
-        # 官方序号与本地编号完全对不上但数量一致 → 按顺序配对并改用官方
-        # 序号（Re:零 袭击篇：本地 [01]~[08] vs 官方 51~58，见 _align_by_order）。
-        # 受设置页「集数按顺序对应」开关控制（scanner.ep_align_order）：
-        # 关闭时跳过，保持本地编号；此时把 ep_align 标记也一并清掉 ——
-        # 它的语义是"**当前**集数来自顺序配对"，功能关了就不该再警示。
+        # 官方序号与本地全不匹配但数量一致 → 按顺序配对并改用官方序号
+        # （见 _align_by_order）；受 ep_align_order 开关控制，关闭时一并清掉 ep_align 标记。
         if self.align_by_order:
             main_videos, aligned_by_order = _align_by_order(
                 main_videos, ep_map, number_matched)
@@ -1440,9 +1233,7 @@ class ScanWorker(NamedThread):
         max_idx = max((i for i, _ in main_videos), default=0)
         next_extra_idx = max_idx + 0.5
 
-        # 记录本次写入/更新的所有 episodes.id —— 收尾时据此清理陈旧行
-        # （见方法末尾"清理陈旧记录"的说明）。用实例属性而不是局部变量：
-        # 写入分散在下面四个循环里，逐个传参太啰嗦。
+        # 记录本次写入的 episode id 供收尾清理陈旧行；用实例属性避免四个循环都传参。
         self._written_episode_ids: set[int] = set()
 
         for idx, v in main_videos:
@@ -1458,17 +1249,8 @@ class ScanWorker(NamedThread):
                 file_path=str(v),
             ))
 
-        # ---- 附加内容（SP / OVA / NCOP / 特典…）----
-        #
-        # 三个设计点：
-        #   ① **显示标签**存进 `ep_label`（`SP01`/`OVA01`/`NCOP3`…）——
-        #      用户要求"文件名写啥就是啥"，前导零也保留；
-        #   ② **排序值**排在正片之后（`extra_sort_index`），符合"附加内容
-        #      在正片下面"的直觉；
-        #   ③ **标题**优先取接口数据（`type != 0` 的条目），拿不到用文件名。
-        #       Bangumi 的 /v0/episodes 目前不返回 SP（`type=1` 查询
-        #      返回 0 条、`total` 也不含），所以实际走文件名分支 —— 这段
-        #      映射留着：接口哪天补上，标题自动恢复，不必再改一遍。
+        # 附加内容：ep_label 存显示标签（保留前导零）、排序值排正片后、标题优先取
+        # 接口数据（当前 /v0/episodes 不返回 SP，实际走文件名）。
         extra_title_map: dict[float, dict] = {}
         for e in bgm_eps:
             try:
@@ -1478,11 +1260,7 @@ class ScanWorker(NamedThread):
             except (TypeError, ValueError):
                 continue
 
-        # 附加内容的排序值：序号取标签内的数字（`SP01` → 1、`NCOP3` → 3），
-        # 取不到时用累计计数兜底（无序号项已在上面补过号，正常不会走到）。
-        # 注意序号在**不同类型间会重复**（SP1 与 OVA1 都是 1），
-        # 所以排序值再叠加一个"类型内计数"才能保证彼此不撞 —— 用 enumerate
-        # 的全局序号做偏置，天然唯一且保持列表顺序。
+        # 排序值用标签序号；不同类序号会重复（SP1/OVA1），用 enumerate 位置做偏置保证唯一。
         for pos, (label, v) in enumerate(extras_videos, start=1):
             m = re.search(r"(\d+)\s*$", label)
             seq = int(m.group(1)) if m else pos
@@ -1534,9 +1312,8 @@ class ScanWorker(NamedThread):
         except Exception as e:  # pragma: no cover - 清理失败不影响集数写入
             log.warning("清理陈旧集数记录失败 subject_id=%s: %s", subject_id, e)
 
-        # 记录「集数是按顺序对应的」这一事实：详情页打开时弹黄色提示
-        # 「可能不准确」。每次填充都会重写 —— 下次重扫若按号对上了，
-        # 标记自动清除（见 Database.set_subject_ep_align）。
+        # 记录「集数按顺序对应」标记（详情页提示可能不准确）；每次填充都重写，
+        # 下次按号对上会自动清除。
         try:
             self.db.set_subject_ep_align(subject_id, aligned_by_order)
         except Exception as e:  # pragma: no cover - 标记失败不影响集数写入

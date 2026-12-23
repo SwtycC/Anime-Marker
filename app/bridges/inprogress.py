@@ -46,18 +46,12 @@ AUTO_UPLOAD_BUSY_MS = 30_000
 
 
 def _collection_time(item: dict) -> str:
-    """取收藏修改时间（ISO 串），缺失时回落缓存写入时间。
-
-    只用于排序与时间兜底；水位比较用 `sync_key`（回落值每次都变，会让每轮都重拉）。
-    """
+    """取收藏修改时间（ISO）；缺失时回落缓存写入时间，水位比较须用 sync_key。"""
     return item.get("collection_updated_at") or item.get("updated_at") or ""
 
 
 def _iso_from_epoch(ts) -> str:
-    """把 Unix 秒转成本地时区 ISO 串；非法值返回空串。
-
-    集级接口的 `updated_at` 是 Unix 秒整数（收藏列表接口才是 ISO 串）。
-    """
+    """把 Unix 秒转成本地时区 ISO 串；空值或非法返回空串，集级接口的 updated_at 即 Unix 秒。"""
     if not ts:
         return ""
     try:
@@ -77,15 +71,11 @@ def _field(item, name: str, default=None):
 
 
 def sync_key(item) -> tuple[str, int]:
-    """返回水位比较键：(collection_updated_at, ep_status)。
-
-    必须用原始字段，不能走 `_collection_time`（缺失时回落成每次不同的拉取时刻）。
-    """
+    """返回水位比较键；须用原始字段，不能走 _collection_time（缺失时每次值都不同）。"""
     return (_field(item, "collection_updated_at") or "",
             int(_field(item, "ep_status") or 0))
 
 
-# 超期兜底的期限（天）。
 RESYNC_AFTER_DAYS = 30
 
 
@@ -94,17 +84,13 @@ def sync_candidates(
     state: dict[int, EpSyncState],
     now: Optional[datetime] = None,
 ) -> list[tuple[dict, str]]:
-    """挑出需要重新拉取集级记录的条目，返回 `[(条目, 原因)]`。
-
-    无水位 / 收藏时间变 / ep_status 变 / 在看（永远重拉）/ 超 30 天。
-    成功但 0 条不重拉（是终态，调用方照常写水位）。
-    """
+    """挑出需重拉集级记录的条目，返回 (条目, 原因) 列表：无水位/收藏时间变/ep_status 变/在看/超 30 天，成功但 0 条不算。"""
     now = now or datetime.now().astimezone()
     out: list[tuple[dict, str]] = []
     for item in collections:
         bid = int(_field(item, "bangumi_id") or 0)
         if not bid or not _field(item, "name"):
-            # 没有 bangumi_id 的残行无法请求，跳过（日志由调用方汇总）
+            # 缺 bangumi_id 的残行无法请求，跳过
             continue
         cur = sync_key(item)
         st = state.get(bid)
@@ -130,10 +116,7 @@ def sync_candidates(
 
 
 def _parse_iso(value: str) -> Optional[datetime]:
-    """把 ISO 串解析为带时区的 datetime；空值或非法返回 None。
-
-    老库的裸时间串（无时区）按本地时区解释。
-    """
+    """把 ISO 串解析为带时区 datetime；空值或非法返回 None，裸串按本地时区。"""
     if not value:
         return None
     try:
@@ -156,12 +139,14 @@ class _FetchWorker(NamedThread):
         username: str,
         max_items: int = MAX_ITEMS,
     ) -> None:
+        """初始化收藏拉取线程。"""
         super().__init__()
         self.api = api
         self.username = username
         self.max_items = max_items
 
     def run(self) -> None:
+        """解析 username 并拉取全部收藏状态，结果经 finished_items 发出。"""
         try:
             # 优先用 Token 解析 username（不是昵称），配置值仅作兜底
             username = ""
@@ -212,8 +197,7 @@ class _FetchWorker(NamedThread):
             if "404" in msg:
                 log.warning("拉取收藏列表 404（通常是 username 填成了昵称）: %s", e)
                 self.finished_items.emit(
-                    [], "用户不存在：请确认「用户 ID」填的是 username（数字 ID）"
-                        "而非昵称，或清空该栏让程序自动从 Token 解析")
+                    [], "用户不存在：请检查用户 ID（填 username 而非昵称）")
                 return
             log.warning("拉取收藏列表失败: %s", e)
             self.finished_items.emit([], msg)
@@ -223,12 +207,7 @@ class _FetchWorker(NamedThread):
 
     @staticmethod
     def _to_cache_item(raw: dict) -> dict:
-        """把 Bangumi collection 条目转成 `replace_inprogress_cache` 的入参。
-
-        `collect_type` 只能取自响应的 `type` 字段，缺失时按「看过」兜底并告警。
-        集数在 `subject.eps`（无顶层 total_eps）；`updated_at` 是收藏修改时间，
-        既是排序依据也是增量水位依据（见 sync_key）。
-        """
+        """把 collection 条目转成 replace_inprogress_cache 入参；type 缺失按「看过」兜底并告警。"""
         subject = raw.get("subject") or {}
         images = subject.get("images") or {}
         cover = images.get("large") or images.get("common") or images.get("medium") or ""
@@ -256,11 +235,7 @@ class _FetchWorker(NamedThread):
 
 
 class _EpisodeWorker(NamedThread):
-    """并发拉取集级观看记录，全量同步并分批回传结果。
-
-    集级接口每部一次请求，线程池并发；worker 只做网络与解析，写库留给主线程
-    （SQLite 只在主线程访问）。
-    """
+    """并发拉取集级观看记录并分批回传；只做网络与解析，写库留给主线程（SQLite 仅主线程访问）。"""
 
     finished_eps = Signal(object, str)    # (汇总 dict, error)
     synced = Signal(object)               # (list[单部结果 dict]，每批一次)
@@ -279,6 +254,7 @@ class _EpisodeWorker(NamedThread):
                                 #   collection_updated_at, ep_status}]
         workers: int = 8,
     ) -> None:
+        """初始化集级同步线程。"""
         super().__init__()
         self.api = api
         self.subjects = subjects[:self.MAX_SUBJECTS]
@@ -287,6 +263,7 @@ class _EpisodeWorker(NamedThread):
         self.fetched_subjects = 0
 
     def run(self) -> None:
+        """并发拉取集级记录并汇总结果，经 finished_eps 发出。"""
         planned = len(self.subjects)
         final: dict[int, dict] = {}       # bangumi_id → 该部**最终**的结果
         if not self.subjects:
@@ -317,8 +294,7 @@ class _EpisodeWorker(NamedThread):
         if summary["failed"] and not summary["synced"]:
             msg = "全部条目的集级记录都拉取失败（可能是网络或 Token 权限）"
         elif summary["failed"]:
-            msg = (f"{summary['failed']} 部拉取失败（其余成功，"
-                   "下次刷新会自动重试）")
+            msg = f"{summary['failed']} 部拉取失败（下次重试）"
         if summary["skipped"]:
             log.warning("有 %s 部返回了原始记录但没有任何可用的逐集记录"
                         "（未写库、未记水位，下次会重试）", summary["skipped"])
@@ -338,6 +314,7 @@ class _EpisodeWorker(NamedThread):
         local = threading.local()
 
         def session_for_thread():
+            """返回当前线程专属的 Session（复制认证头与代理，不带重试）。"""
             s = getattr(local, "session", None)
             if s is None:
                 s = requests.Session()
@@ -370,11 +347,7 @@ class _EpisodeWorker(NamedThread):
         return results
 
     def _fetch_one(self, session_for_thread, s: dict) -> dict:
-        """拉取单部的逐集记录，返回结果字典（异常转成 ok=False）。
-
-        `no_time > 0 且 rows 为空` 表示记录因缺时间戳被整批丢弃，
-        调用方据此不写库、不记水位；水位字段原样回传（见 `_on_ep_synced`）。
-        """
+        """拉取单部逐集记录，异常转成 ok=False；no_time>0 且 rows 为空表示缺时间戳整批丢弃。"""
         bid = int(s.get("bangumi_id") or 0)
         out = {
             "bangumi_id": bid,
@@ -426,10 +399,7 @@ class _EpisodeWorker(NamedThread):
 
     @staticmethod
     def _summary(final: dict[int, dict]) -> dict:
-        """汇总每部结果为计数：synced / no_marks / skipped / failed。
-
-        skipped 仅指记录因缺时间戳被整批丢弃（不写库、不记水位）。
-        """
+        """汇总每部结果为计数；skipped 仅指因缺时间戳被整批丢弃（不写库、不记水位）。"""
         summary = {"synced": 0, "rows": 0, "no_marks": 0, "skipped": 0,
                    "failed": 0}
         for r in final.values():
@@ -471,16 +441,11 @@ class _EpisodeWorker(NamedThread):
 
 
 class _UploadWorker(NamedThread):
-    """把「本地看过、Bangumi 还没标」的集逐条补传。
-
-    串行（量小，避免多 Session）；每条目先 GET 核对远端再 PATCH，
-    防止重复写入动态；读不到远端则本轮跳过。遇到 401/403 立即整批中止。
-    """
+    """逐条补传本地看过记录：每条目先 GET 核对远端再 PATCH，遇 401/403 整批中止。"""
 
     progress = Signal(int, int)               # (已处理, 总数)
-    # (成功数, 失败数, 成功 {bid: [eid]}, 已标过 {bid: [eid]}, 远端时间 {bid: {eid: ISO}},
-    #  失败 {bid: [eid]}, 中止原因)。结果随信号送（不读已销毁的 worker）；
-    # 中止原因为空 = 正常跑完，非空 = Token 被拒整批中止（重试无意义）。
+    # (成功数, 失败数, uploaded, already, already_times, failed, 中止原因)；
+    # 中止原因为空 = 正常跑完，非空 = Token 被拒整批中止。
     finished_upload = Signal(int, int, object, object, object, object, str)
 
     def __init__(
@@ -489,12 +454,13 @@ class _UploadWorker(NamedThread):
         tasks: list[tuple[int, list[dict]]],
         parent: Optional[QObject] = None,
     ) -> None:
+        """初始化补传线程。"""
         super().__init__(parent)
         self.api = api
-        # [(bangumi_id, [{bangumi_ep_id, ep_index}, ...]), ...]
-        self.tasks = tasks
+        self.tasks = tasks      # [(bangumi_id, [{bangumi_ep_id, ep_index}, ...]), ...]
 
     def run(self) -> None:
+        """逐集核对远端并补传，结果经 finished_upload 发出。"""
         ok = fail = 0
         done = 0
         total = sum(len(eps) for _, eps in self.tasks)
@@ -508,9 +474,8 @@ class _UploadWorker(NamedThread):
             if aborted:
                 break
 
-            # ---- 0. 先核对远端：已在 Bangumi 标过的跳过 ----
-            # 上次 PATCH 可能已生效但响应超时，重复 PATCH 会在动态里多一条；
-            # episode_type=None 不做类型筛选，否则待传的 SP 会被漏掉。
+            # 先 GET 核对远端：上次 PATCH 可能已生效但响应超时，重复会多一条动态；
+            # episode_type=None 不做筛选，否则待传的 SP 会被漏掉。
             try:
                 remote = self.api.get_subject_episode_collections(
                     int(bid), episode_type=None)
@@ -608,10 +573,12 @@ class _ResolveUserWorker(NamedThread):
     done = Signal(bool, str, str, str)
 
     def __init__(self, api: BangumiClient, parent=None) -> None:
+        """初始化用户名解析线程。"""
         super().__init__(parent)
         self._api = api
 
     def run(self) -> None:
+        """解析 Token 对应用户名，结果经 done 发出。"""
         try:
             me = self._api.get_me()
         except Exception as e:
@@ -642,7 +609,8 @@ class InProgressBridge(QObject):
     started = Signal()
     finished = Signal(int)        # 拉到的条数
     failed = Signal(str)          # 错误文案
-    message = Signal(str)         # 中间进度文案
+    message = Signal(str)         # 中间进度文案（状态栏）
+    notice = Signal(str)          # 手动触发的结论文案（顶部提示框）
     # Token → username 解析完成：ok, username, nickname, message
     # （设置页「检测」按钮用，异步回传，见 resolveUsername）
     usernameResolved = Signal(bool, str, str, str)
@@ -654,6 +622,7 @@ class InProgressBridge(QObject):
         api: BangumiClient,
         parent: Optional[QObject] = None,
     ) -> None:
+        """初始化桥接并创建自动补传计时器。"""
         super().__init__(parent)
         self._db = db
         self._config = config
@@ -666,6 +635,9 @@ class InProgressBridge(QObject):
         self._resolve_worker: Optional[_ResolveUserWorker] = None
         # 待传集的本地行（bangumi_ep_id → 行），上传成功后写回用
         self._upload_meta: dict[int, dict] = {}
+        # 当前这轮拉取 / 补传是否手动触发：自动触发的静默，只写日志
+        self._manual = True
+        self._upload_manual = True
         # 自动补传计时器：失败后按退避重查，触发点见 kickAutoUpload
         self._auto_upload_timer = QTimer(self)
         self._auto_upload_timer.setSingleShot(True)
@@ -681,6 +653,7 @@ class InProgressBridge(QObject):
 
     # ---------- 配置 ----------
     def set_api(self, api: BangumiClient) -> None:
+        """注入 Bangumi 客户端。"""
         self._api = api
 
     def set_done_hook(self, hook) -> None:
@@ -692,42 +665,80 @@ class InProgressBridge(QObject):
         self._ep_done_hook = hook
 
     def set_upload_done_hook(self, hook) -> None:
-        """设置补传成功后的回调，参数为涉及的本地条目 id 列表。
-
-        补传可能让「整部看完」首次成立，需回调上层重跑自动完结判定。
-        """
+        """设置补传成功后的回调（参数为涉及的本地条目 id 列表），供上层重跑自动完结判定。"""
         self._upload_done_hook = hook
 
     # ---------- 状态 ----------
     @Property(bool, notify=runningChanged)
     def running(self) -> bool:
+        """是否正在拉取收藏或集级记录。"""
         return self._running
 
     def _set_running(self, value: bool) -> None:
+        """更新运行状态并发出变更通知。"""
         if self._running != value:
             self._running = value
             self.runningChanged.emit()
 
+    def _notify(self, text: str) -> None:
+        """按触发来源决定是否发出进度提示；自动触发静默。"""
+        if self._manual:
+            self.message.emit(text)
+
+    def _notice(self, text: str) -> None:
+        """手动触发时同时发出状态栏与顶部提示框文案；自动触发静默。
+
+        Args:
+            text: 结论文案。
+        """
+        if self._manual:
+            self.message.emit(text)
+            self.notice.emit(text)
+
+    def _fail(self, text: str) -> None:
+        """按触发来源决定是否发出拉取失败提示；自动触发静默。"""
+        if self._manual:
+            self.failed.emit(text)
+
+    def _notify_upload(self, text: str) -> None:
+        """按触发来源决定是否发出补传提示；自动补传静默。"""
+        if self._upload_manual:
+            self.message.emit(text)
+
     # ---------- 拉取 ----------
     @Slot()
     def refresh(self) -> None:
-        """拉取收藏列表并写入缓存；重复调用会被忽略。"""
+        """手动刷新：拉取收藏列表并写入缓存；重复调用会被忽略。"""
+        self._refresh(manual=True)
+
+    @Slot()
+    def refreshAuto(self) -> None:
+        """后台自动刷新（播放结束 / 扫描完成）：静默，只写日志。"""
+        self._refresh(manual=False)
+
+    def _refresh(self, manual: bool) -> None:
+        """拉取收藏列表并写入缓存；重复调用会被忽略。
+
+        Args:
+            manual: 是否用户手动触发；False 时不发界面提示。
+        """
+        if self._running:
+            log.info("收藏列表拉取中，忽略本次请求")
+            return
+        self._manual = manual
         if not getattr(self._api, "enabled", True):
             log.info("Bangumi 已关闭，跳过收藏列表拉取")
-            self.message.emit("Bangumi 已关闭，未拉取收藏")
+            self._notice("Bangumi 已关闭")
             return
         if not getattr(self._api, "has_token", False):
             log.info("未配置 Bangumi Token，跳过收藏列表拉取")
-            self.message.emit("未配置 Bangumi Token，无法拉取收藏列表")
-            return
-        if self._running:
-            log.info("收藏列表拉取中，忽略本次请求")
+            self._notice("未配置 Bangumi Token")
             return
 
         username = (self._config.get("bangumi", "username", "") or "").strip()
         self._set_running(True)
         self.started.emit()
-        self.message.emit("正在拉取 Bangumi 看过列表…")
+        self._notify("正在拉取收藏…")
 
         self._worker = _FetchWorker(self._api, username, MAX_ITEMS)
         self._worker.finished_items.connect(self._on_finished)
@@ -735,12 +746,13 @@ class InProgressBridge(QObject):
         self._worker.start()
 
     def _on_finished(self, items: list, error: str) -> None:
+        """处理收藏拉取结果并写缓存，随后发起集级同步。"""
         self._set_running(False)
 
         if error:
             # 离线降级：保留旧缓存，只报错
             log.warning("收藏列表拉取失败，保留旧缓存: %s", error)
-            self.failed.emit(error)
+            self._fail(error)
             return
 
         if not items:
@@ -748,7 +760,7 @@ class InProgressBridge(QObject):
             self._db.replace_inprogress_cache([])
             self._refresh_library()
             self.finished.emit(0)
-            self.message.emit("Bangumi 上没有「看过」的动漫")
+            self._notice("没有「看过」的动漫")
             return
 
         try:
@@ -757,7 +769,7 @@ class InProgressBridge(QObject):
                                               truncated=len(items) >= MAX_ITEMS)
         except Exception as e:
             log.exception("写入在看缓存失败: %s", e)
-            self.failed.emit(f"写入缓存失败：{e}")
+            self._fail(f"写入失败：{e}")
             return
 
         done_n = sum(1 for it in items
@@ -768,25 +780,20 @@ class InProgressBridge(QObject):
                  len(items), done_n, doing_n)
         self._refresh_library()
         self.finished.emit(done_n)        # 对外沿用"看过条数"口径
-        self.message.emit(
-            f"Bangumi 收藏已更新（看过 {done_n} 部 · 在看 {doing_n} 部）")
+        self._notice(
+            f"收藏已更新（看过 {done_n} · 在看 {doing_n}）")
 
-        # ---- 第二阶段：拉「最近 N 部」的集级观看记录 ----
         self._start_episode_fetch(items)
 
     def _start_episode_fetch(self, collections: list) -> None:
-        """增量同步集级观看记录（ep_timeline_count <= 0 时跳过）。
-
-        按收藏时间倒序，让最新记录先落库；截断必须在过滤候选之后，
-        否则排在尾部的条目永远轮不到。
-        """
+        """增量同步最近 N 部集级记录（N<=0 跳过）；候选取最新并过滤后再按上限截断。"""
         try:
             n = self._config.getint("bangumi", "ep_timeline_count", 30)
         except Exception:
             n = 30
         if n <= 0:
             log.info("集级时间线已关闭（ep_timeline_count=0），跳过同步")
-            self.message.emit("集级时间线已关闭")
+            self._notice("集级时间线已关闭")
             return
 
         ordered = sorted(collections, key=_collection_time, reverse=True)
@@ -799,7 +806,7 @@ class InProgressBridge(QObject):
         cands = sync_candidates(ordered, state)
         if not cands:
             log.info("集级记录已是最新，无需同步（候选 %s 部）", len(collections))
-            self.message.emit("集级观看记录已是最新")
+            self._notice("集记录已是最新")
             return
 
         # 一次建映射，避免循环里逐部查库
@@ -838,7 +845,7 @@ class InProgressBridge(QObject):
                  planned,
                  " ".join(f"{k} {v}" for k, v in sorted(dist.items())),
                  f"，本次先做 {len(subjects)} 部" if trimmed else "")
-        self.message.emit(f"正在同步集级记录（{len(subjects)} 部）…")
+        self._notify(f"正在同步集记录（{len(subjects)} 部）…")
         self._set_running(True)
 
         self._ep_worker = _EpisodeWorker(self._api, subjects)
@@ -852,15 +859,11 @@ class InProgressBridge(QObject):
         """按部数上报进度，供状态栏显示。"""
         # 只在整数百分比变化时报一次，避免刷屏
         if total and (done == total or done % max(1, total // 10) == 0):
-            self.message.emit(f"正在同步集级记录… {done}/{total} 部")
+            self._notify(f"同步中… {done}/{total}")
 
     @Slot(object)
     def _on_ep_synced(self, batch: list) -> None:
-        """收到一批单部结果就落库（每批 10 部）。
-
-        ok=False 或 no_time>0 且 rows 为空：不写、不记水位，下次重试；
-        其余（含成功但 0 条）写库并记水位，0 条是正常终态。
-        """
+        """落库一批单部结果并节流刷新界面；ok=False 或缺时间整批丢弃的不写库、不记水位。"""
         written = 0
         no_marks = 0        # "成功但确实 0 条"的部数（正常终态，不是跳过）
         for r in batch or []:
@@ -898,10 +901,12 @@ class InProgressBridge(QObject):
         QTimer.singleShot(1000, self._flush_ui_refresh)
 
     def _flush_ui_refresh(self) -> None:
+        """执行挂起的界面刷新并复位节流标记。"""
         self._ui_refresh_pending = False
         self._refresh_ep_view()
 
     def _refresh_ep_view(self) -> None:
+        """回调上层重取集级观看记录。"""
         if self._ep_done_hook is not None:
             try:
                 self._ep_done_hook()
@@ -921,7 +926,7 @@ class InProgressBridge(QObject):
         if summary and not synced and failed:
             # 全军覆没才算失败（此时一条都没写进去）
             log.warning("集级记录同步失败: %s", error)
-            self.failed.emit(error)
+            self._fail(error)
             return
 
         # 结束时强制刷一次，保证节流窗口内最后那批也上屏
@@ -935,16 +940,17 @@ class InProgressBridge(QObject):
             parts.append(f"跳过 {skipped} 部")
         if failed:
             parts.append(f"失败 {failed} 部")
-        self.message.emit("集级观看记录已同步（" + "，".join(parts) + "）")
+        self._notice("集记录已同步（" + "，".join(parts) + "）")
 
     def _refresh_library(self) -> None:
+        """回调上层刷新收藏缓存。"""
         if self._done_hook is not None:
             try:
                 self._done_hook()
             except Exception:
                 log.exception("刷新收藏数据缓存失败")
 
-    # ---------- 补传：本地看过 → Bangumi（F21）----------
+    # ---------- 补传：本地看过 → Bangumi ----------
 
     @staticmethod
     def _short_title(title: str, limit: int = 24) -> str:
@@ -1000,12 +1006,7 @@ class InProgressBridge(QObject):
 
     @Slot("QVariantList", result="QVariantMap")
     def uploadEpisodes(self, episode_ids: list) -> dict:
-        """把勾选的那几集补传到 Bangumi（幂等）。
-
-        待传判据仍由 `Database.pending_uploads()` 给出再按 episode_id 过滤，
-        重复点击不会重复 POST；实际请求在 `_UploadWorker` 线程里跑。
-        返回 `{"ok", "pending", "blocked", "subjects", "message"}`。
-        """
+        """补传勾选的集（幂等），请求在 _UploadWorker 线程执行；返回 ok/pending/subjects/message 字典。"""
         # worker 可能已被 deleteLater 销毁，isRunning() 会抛 RuntimeError
         try:
             if self._upload_worker is not None and self._upload_worker.isRunning():
@@ -1021,12 +1022,12 @@ class InProgressBridge(QObject):
 
         if not getattr(self._api, "enabled", True):
             return {"ok": False, "pending": 0, "subjects": 0,
-                    "message": "Bangumi 已关闭，无法补传"}
+                    "message": "Bangumi 已关闭"}
 
         # 没配 Token 时 PATCH 必然 401，直接说清该做什么
         if not getattr(self._api, "has_token", False):
             return {"ok": False, "pending": 0, "subjects": 0,
-                    "message": "尚未配置 Bangumi Token，无法补传（请到设置页填写）"}
+                    "message": "未配置 Bangumi Token"}
 
         try:
             tasks, meta, unmatched, blocked = self._collect_upload_tasks(ids)
@@ -1037,12 +1038,13 @@ class InProgressBridge(QObject):
         self._upload_meta = meta
 
         if not tasks:
-            msg = "勾选的集都不需要上传了（可能刚刚已经同步过）"
+            msg = "没有需要补传的集"
             if unmatched:
-                msg += f"；{unmatched} 集所在条目未匹配 Bangumi"
+                msg += f"（{unmatched} 集未匹配）"
             return {"ok": True, "pending": 0, "subjects": 0, "message": msg}
 
         total = sum(len(eps) for _, eps in tasks)
+        self._upload_manual = True
         self._upload_worker = _UploadWorker(self._api, tasks)
         self._upload_worker.progress.connect(self._on_upload_progress)
         self._upload_worker.finished_upload.connect(self._on_upload_finished)
@@ -1054,19 +1056,14 @@ class InProgressBridge(QObject):
                  len(ids), total, self._upload_target_desc(tasks), unmatched)
         msg = f"开始补传 {total} 集（{len(tasks)} 部）…"
         if blocked:
-            msg += f"；另有 {blocked} 集缺 Bangumi 集号，无法补传"
+            msg += f"（{blocked} 集缺集号）"
         return {"ok": True, "pending": total, "subjects": len(tasks),
                 "message": msg}
 
     # ---------- 自动补传 ----------
     @Slot()
     def kickAutoUpload(self) -> None:
-        """外部触发一次自动补传检查（启动 / 播放结束 / 配置保存 / 补全完成）。
-
-        补的是 `pending_uploads()` 的全部结果，与手动上传同源；
-        auto_upload 关闭、没 Token、上一批还在跑时跳过。
-        失败后按退避自行重试，401 不重试。
-        """
+        """外部触发一次自动补传检查（启动/播放结束/配置保存/补全完成），失败按退避重试，401 不重试。"""
         # 立刻跑：外部触发说明"环境可能刚变好"，已排的退避作废
         self._auto_upload_timer.stop()
         self._auto_upload_tick()
@@ -1099,26 +1096,20 @@ class InProgressBridge(QObject):
 
         self._upload_meta = meta
         total = sum(len(eps) for _, eps in tasks)
+        self._upload_manual = False
         self._upload_worker = _UploadWorker(self._api, tasks)
         self._upload_worker.progress.connect(self._on_upload_progress)
         self._upload_worker.finished_upload.connect(self._on_upload_finished)
         self._upload_worker.finished.connect(self._upload_worker.deleteLater)
         self._upload_worker.start()
-        log.info("开始自动补传：%s 集 → %s（%s 集所在条目未匹配 Bangumi，已跳过）",
-                 total, self._upload_target_desc(tasks), unmatched)
-        msg = f"自动补传 {total} 集（{len(tasks)} 部）…"
-        if blocked:
-            msg += f"；另有 {blocked} 集缺 Bangumi 集号，无法补传"
-        self.message.emit(msg)
+        # 自动补传只写日志，不弹提示（提示只属于用户手动发起的操作）
+        log.info("开始自动补传：%s 集 → %s（%s 集未匹配 Bangumi，%s 集缺集号，已跳过）",
+                 total, self._upload_target_desc(tasks), unmatched, blocked)
 
     def _collect_upload_tasks(
         self, selected: Optional[set[int]]
     ) -> tuple[list[tuple[int, list[dict]]], dict[int, dict], int, int]:
-        """把待传清单组装成 `_UploadWorker` 的 tasks。
-
-        `selected=None` 表示全部待传；否则只取勾选的集。
-        返回 `(tasks, meta, 未匹配条目的集数, 缺集号无法补传的集数)`。
-        """
+        """组装 _UploadWorker 的 tasks：selected=None 取全部待传，返回 (tasks, meta, 未匹配集数, 缺集号集数)。"""
         pend = self._db.pending_uploads()
         blocked = sum(self._db.blocked_upload_counts().values())
         tasks: list[tuple[int, list[dict]]] = []
@@ -1160,9 +1151,9 @@ class InProgressBridge(QObject):
             self._auto_upload_timer.start(delay)
 
     def _on_upload_progress(self, done: int, total: int) -> None:
-        # 只在整数分档时报一次，别刷屏
+        """按 20% 分档上报补传进度。"""
         if total and (done == total or done % max(1, total // 5) == 0):
-            self.message.emit(f"补传中… {done}/{total} 条")
+            self._notify_upload(f"补传中… {done}/{total}")
 
     def _on_upload_finished(self, ok: int, fail: int,
                             uploaded: dict | None = None,
@@ -1170,11 +1161,12 @@ class InProgressBridge(QObject):
                             already_times: dict | None = None,
                             failed: dict | None = None,
                             aborted: str = "") -> None:
-        """补传结束：先把结果写回本地，再刷新集级记录并通知自动完结回查。
+        """补传结束：写回本地、清水位、回调自动完结并按失败排重试。
 
-        `uploaded`（PATCH 成功）与 `already`（远端已是 type=2、跳过 PATCH）
-        都要写回 `watched_episodes`，否则会一直留在待传清单里。
-        `uploaded` 的 `watched_at` 取上传时刻，`already` 取远端原始时间。
+        Args:
+            uploaded: PATCH 成功的 {bangumi_id: [eid]}，watched_at 取上传时刻。
+            already: 远端已是 type=2 的 {bangumi_id: [eid]}，watched_at 取远端时间。
+            aborted: 非空表示 Token 被拒、整批中止。
         """
         n_already = sum(len(v) for v in (already or {}).values())
 
@@ -1207,14 +1199,11 @@ class InProgressBridge(QObject):
             except Exception as e:
                 log.warning("写回本地失败（不影响上传，下次同步会补上）: %s", e)
 
-        # ---- 1b. 不要去改 `inprogress_cache.ep_status` ----
-        # 那一列是 Bangumi 的「本季第几集」，而 ep_index 是全系列累计集号，
-        # 混用会显示成「95 / 24 集」；而且在看页进度已取 max(缓存, 本地)，
-        # 不需要改缓存，只需下面刷新一次。
+        # 不改 inprogress_cache.ep_status：那是「本季第几集」，混用累计 ep_index
+        # 会显示成「95 / 24 集」；在看页进度已取 max(缓存, 本地)，刷新即可。
         touched = set((uploaded or {}).keys()) | set((already or {}).keys())
 
-        # ---- 1c. 点名具体动漫 ----
-        # 失败的要让用户知道去小窗里找哪一部；成功的一并列出来对照
+        # 点名具体动漫，方便用户在小窗里找到失败项并对照成功项
         ok_names = self._upload_subject_names(uploaded)
         if ok_names:
             log.info("补传成功 %s 条，涉及动漫：%s", ok, "、".join(ok_names))
@@ -1254,28 +1243,35 @@ class InProgressBridge(QObject):
         if aborted:
             # Token 被拒：不能劝用户"再点一次"，也不排重试（等配置保存再触发）
             self._auto_retry_index = 0
-            tail = f"（已成功 {ok} 条）" if ok else ""
-            self.message.emit(f"补传中止：{aborted}{tail}")
+            tail = f"（已成功 {ok}）" if ok else ""
+            self._notify_upload(f"补传中止：{aborted}{tail}")
+            if not self._upload_manual:
+                log.warning("自动补传中止：%s%s", aborted, tail)
             return
         auto_on = self._config.getbool("bangumi", "auto_upload", True)
         if fail:
             # 失败的不清掉待上传状态，小窗里再点一次即只补它们
             who = f"（{'、'.join(fail_names)}）" if fail_names else ""
-            tail = "（将自动重试）" if auto_on else "（可再点一次只补失败的）"
-            skipped = f"，已在 Bangumi {n_already} 条（跳过）" if n_already else ""
-            self.message.emit(
-                f"补传完成：成功 {ok} 条{skipped}，失败 {fail} 条{who}{tail}")
+            tail = "（将自动重试）" if auto_on else "（可再点一次）"
+            skipped = f"，跳过 {n_already} 条" if n_already else ""
+            self._notify_upload(
+                f"补传完成：成功 {ok}，失败 {fail}{skipped}{who}{tail}")
+            if not self._upload_manual:
+                log.warning("自动补传未完成：成功 %s 条，失败 %s 条", ok, fail)
         else:
             who = f"（{'、'.join(ok_names)}）" if ok_names else ""
             if n_already and not ok:
                 # 全部都是"远端已标过"：这轮没有新写入，不要报成"已同步"
-                self.message.emit(
-                    f"补传完成：{n_already} 条已在 Bangumi，无需重复上传")
+                self._notify_upload(
+                    f"无需补传：{n_already} 条已在 Bangumi")
             elif n_already:
-                self.message.emit(
-                    f"补传完成：新增 {ok} 条，{n_already} 条已在 Bangumi（跳过）{who}")
+                self._notify_upload(
+                    f"补传完成：新增 {ok}，跳过 {n_already} 条{who}")
             else:
-                self.message.emit(f"补传完成：{ok} 条已同步到 Bangumi{who}")
+                self._notify_upload(f"补传完成：已同步 {ok} 条{who}")
+            if not self._upload_manual:
+                log.info("自动补传完成：新增 %s 条，已在 Bangumi %s 条",
+                         ok, n_already)
 
         # ---- 4. 有失败 → 按退避自己再来一次（401 已在上方 return）----
         if fail and auto_on:
@@ -1290,16 +1286,10 @@ class InProgressBridge(QObject):
 
     @Slot(str)
     def resolveUsername(self, token: str = "") -> None:
-        """用指定 Token 解析当前账号的 username（设置页「检测」按钮，异步）。
-
-        后台请求 + 信号回传，避免 get_me 的超时压在 UI 线程上。
-        传值则临时构造客户端探测，不污染主 api、不写盘；
-        结果经 `usernameResolved(ok, username, nickname, message)` 发出。
-        """
+        """用 Token 后台解析账号 username（结果经 usernameResolved 发出）；token 非空时优先用它探测。"""
         token = (token or "").strip()
         if not getattr(self._api, "enabled", True):
-            self.usernameResolved.emit(
-                False, "", "", "Bangumi 已关闭（请先在设置页启用）")
+            self.usernameResolved.emit(False, "", "", "Bangumi 已关闭")
             return
         # BangumiClient 不保存原始 token/proxy，这里从配置读；
         # 输入框里的 token 优先（用户可能改了还没保存）
@@ -1324,10 +1314,7 @@ class InProgressBridge(QObject):
     # ---------- 配置变更 ----------
     @Slot()
     def applyEpisodeCount(self) -> None:
-        """配置保存后调用：ep_timeline_count 变了，通知界面重算显示。
-
-        该配置只管显示条数：既不触发拉取，也不裁剪数据表（完整历史要保留）。
-        """
+        """配置保存后按新 ep_timeline_count 重算显示；只管显示条数，不触发拉取也不裁剪数据。"""
         try:
             n = self._config.getint("bangumi", "ep_timeline_count", 30)
         except Exception:
@@ -1335,7 +1322,7 @@ class InProgressBridge(QObject):
         log.info("动态页显示条数改为 %s 条（同步范围不受影响，数据保留）", n)
         self._refresh_ep_view()
         if n <= 0:
-            self.message.emit("集级时间线已关闭（下次刷新起不再同步）")
+            self.message.emit("集级时间线已关闭")
 
     @Slot(result=bool)
     def epSyncNeeded(self) -> bool:
@@ -1350,13 +1337,10 @@ class InProgressBridge(QObject):
 
     @Slot()
     def resyncAll(self) -> None:
-        """清空同步水位并重跑一次（重建完整观看记录的手动入口）。
-
-        清水位后所有条目被判成首次，下一次刷新会全量重拉（约十几秒）。
-        """
+        """清空同步水位并全量重拉，作为重建完整观看记录的手动入口。"""
         if self._running:
             log.info("正在拉取，忽略重建请求")
-            self.message.emit("正在同步中，请稍后再试")
+            self.message.emit("正在同步中…")
             return
         try:
             self._db.clear_ep_sync_state()
@@ -1365,17 +1349,13 @@ class InProgressBridge(QObject):
             log.exception("清空同步水位失败: %s", e)
             self.message.emit(f"重建失败：{e}")
             return
-        self.message.emit("已重置同步记录，开始全量重新同步…")
+        self.message.emit("已重置，开始全量同步…")
         self.refresh()
 
     # ---------- 清理 ----------
     @Slot()
     def cancel(self) -> None:
-        """退出时等待未完成的拉取（不强杀线程，只等它自然结束）。
-
-        worker 连了 finished → deleteLater，线程结束后对象已销毁，
-        isRunning() 会抛 RuntimeError —— 忽略即可。
-        """
+        """退出时等待未完成的拉取线程自然结束（对象已销毁时忽略 RuntimeError）。"""
         # 先停计时器：退出过程中它到点会去查即将关闭的数据库
         self._auto_upload_timer.stop()
         for w, label in ((self._worker, "收藏列表"), (self._ep_worker, "集级记录"),

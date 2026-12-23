@@ -300,7 +300,7 @@ class QmlApp:
             if self.library_bridge.needsRemoteRefresh(subject_id):
                 log.info("播放结束，自动回查 Bangumi 收藏数据"
                          "（缓存较旧，或该条目编号跨篇章、本地推不出进度）")
-                self.inprogress_bridge.refresh()
+                self.inprogress_bridge.refreshAuto()
         except Exception as e:          # pragma: no cover - 防御性
             log.warning("播放结束后自动回查收藏数据失败：%s", e)
 
@@ -327,7 +327,7 @@ class QmlApp:
             return
         log.info("开始「下载完自动扫描」：%s（subject_id=%s）",
                  subj.name_cn or subj.name or "", subject_id)
-        self.scanner_bridge.startSubject(int(subject_id))
+        self.scanner_bridge.startSubjectAuto(int(subject_id))
 
     # ---------- 配置变更 ----------
     def _rebuild_services(self) -> None:
@@ -383,7 +383,7 @@ class QmlApp:
                      "（海报墙已刷新；如需同步请在设置里填 Token）")
             return
         try:
-            self.inprogress_bridge.refresh()
+            self.inprogress_bridge.refreshAuto()
             log.info("扫描完成，已顺带发起「在看 / 动态」同步")
         except Exception as e:
             # 同步失败不影响扫描结果本身（海报墙已刷新），只记警告
