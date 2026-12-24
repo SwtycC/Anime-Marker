@@ -99,10 +99,12 @@ DEFAULTS: dict[str, dict[str, str]] = {
     },
     "monitor": {
         "poll_interval": "3",
-        # 看完一集的判定阈值（播放进度 0~1）。
-        "trigger_threshold": "0.93",
-        # 达到阈值时是否关闭播放器（WM_CLOSE）并把本软件提到最前；默认关。
-        "exit_player_on_trigger": "false",
+        # 自动标记看过的进度（播放进度 0~1）。
+        "mark_progress": "0.9",
+        # 达到「退出播放器进度」后是否关闭播放器（WM_CLOSE）并把本软件提到最前；默认关。
+        "exit_player_enabled": "false",
+        # 关闭播放器所用的独立进度（播放进度 0~1），与 mark_progress 互不影响。
+        "exit_player_progress": "0.94",
         "title_regex": "",
     },
     "update": {
@@ -304,6 +306,11 @@ class Config:
         return self.getint("monitor", "poll_interval", 3)
 
     @property
-    def trigger_threshold(self) -> float:
-        """看完一集的进度阈值（0~1）。"""
-        return self.getfloat("monitor", "trigger_threshold", 0.93)
+    def mark_progress(self) -> float:
+        """自动标记看过的进度（0~1）。"""
+        return self.getfloat("monitor", "mark_progress", 0.9)
+
+    @property
+    def exit_player_progress(self) -> float:
+        """自动关闭播放器的进度（0~1）。"""
+        return self.getfloat("monitor", "exit_player_progress", 0.94)

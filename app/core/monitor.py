@@ -151,8 +151,8 @@ class ProgressMonitor(QObject):
 
     progress_changed = Signal(int, float)   # episode_id, progress
     watched = Signal(int)                   # episode_id
-    # 进度到达阈值（不论该集此前是否已标过看过），「到达阈值后关播放器」挂这里
-    threshold_reached = Signal(int)         # episode_id
+    # 进度到达「退出播放器进度」（不论该集此前是否已标过看过），退出播放器挂这里
+    exit_reached = Signal(int)              # episode_id
     error = Signal(str)
     # 整部看完 → 自动标记「看过」成功（本地已改）：(subject_id, 名称)
     subject_completed = Signal(int, str)
@@ -167,7 +167,8 @@ class ProgressMonitor(QObject):
         db: Database,
         api: BangumiClient,
         poll_interval: int = 3,
-        trigger_threshold: float = 0.93,
+        mark_progress: float = 0.9,
+        exit_player_progress: float = 0.94,
         title_regex: str = "",
         auto_upload: bool = True,
         auto_complete: bool = True,
@@ -181,13 +182,15 @@ class ProgressMonitor(QObject):
         self.auto_upload = bool(auto_upload)
         # 每集都看过 → 自动把条目标为「看过」（见 maybe_complete_subject）
         self.auto_complete = bool(auto_complete)
-        self.threshold = trigger_threshold
+        self.mark_progress = mark_progress
+        self.exit_progress = exit_player_progress
         self.title_regex = title_regex or None
         self._timer = QTimer(self)
         self._timer.setInterval(max(1, poll_interval) * 1000)
         self._timer.timeout.connect(self._tick)
         self._episode: Optional[Episode] = None
         self._triggered: set[int] = set()
+        self._exit_triggered: set[int] = set()
         # 上一轮读到的播放位置（ms），用来判断位置是否在推进
         self._last_pos: Optional[int] = None
         # 连续读不到进度的次数
@@ -199,7 +202,8 @@ class ProgressMonitor(QObject):
     def apply_config(
         self,
         poll_interval: Optional[int] = None,
-        trigger_threshold: Optional[float] = None,
+        mark_progress: Optional[float] = None,
+        exit_player_progress: Optional[float] = None,
         title_regex: Optional[str] = None,
         auto_upload: Optional[bool] = None,
         auto_complete: Optional[bool] = None,
@@ -207,8 +211,10 @@ class ProgressMonitor(QObject):
         """运行中更新监控参数（设置页保存后调用）；只改传入的项。"""
         if poll_interval is not None:
             self._timer.setInterval(max(1, int(poll_interval)) * 1000)
-        if trigger_threshold is not None:
-            self.threshold = float(trigger_threshold)
+        if mark_progress is not None:
+            self.mark_progress = float(mark_progress)
+        if exit_player_progress is not None:
+            self.exit_progress = float(exit_player_progress)
         if title_regex is not None:
             self.title_regex = title_regex or None
         if auto_upload is not None:
@@ -228,6 +234,7 @@ class ProgressMonitor(QObject):
         """开始监控某集。"""
         self._episode = episode
         self._triggered.discard(episode.id)
+        self._exit_triggered.discard(episode.id)
         self._last_pos = None
         self._misses = 0
         self._timer.start()
@@ -257,7 +264,7 @@ class ProgressMonitor(QObject):
 
     # ---------- 内部 ----------
     def _tick(self) -> None:
-        """轮询一次：读进度、落库、阈值判定。"""
+        """轮询一次：读进度、落库、标记与退出进度判定。"""
         ep = self._episode
         if ep is None:
             self.stop()
@@ -281,15 +288,19 @@ class ProgressMonitor(QObject):
 
         self.progress_changed.emit(ep.id, progress)
 
-        # 阈值判定：必须位置在推进（暂停在 98% 不算；拖动跳变也算推进）。
+        # 标记与退出进度判定：必须位置在推进（暂停在 98% 不算；拖动跳变也算推进）。
         # watched 现查库而非用 ep.watched 快照（播放中可能被手动标记/补传）；
-        # 「已看过」只挡标记，不挡 threshold_reached（重看仍要退播放器）。
-        if (progress >= self.threshold and advancing
+        # 「已看过」只挡标记，不挡退出播放器判定（重看仍要退出）。
+        # 标记判定必须排在退出判定之前：拖进度直达两者时，先落库再发退出信号。
+        if (progress >= self.mark_progress and advancing
                 and ep.id not in self._triggered):
             self._triggered.add(ep.id)
             if not self._is_watched(ep.id):
                 self._trigger_watched(ep)
-            self.threshold_reached.emit(ep.id)
+        if (progress >= self.exit_progress and advancing
+                and ep.id not in self._exit_triggered):
+            self._exit_triggered.add(ep.id)
+            self.exit_reached.emit(ep.id)
 
     def _is_watched(self, episode_id: int) -> bool:
         """现查库确认该集是否已标记看过；查不到时保守返回 True。"""
