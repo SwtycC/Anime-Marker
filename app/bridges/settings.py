@@ -1,13 +1,8 @@
-"""配置桥接：把 config.ini 的读写暴露给 QML。
+"""配置桥接：把 config.ini 的读写与文件选择暴露给 QML。
 
-设计要点：
-1. **批量读取**：QML 侧一次 `getAll()` 拿回整份配置（dict），
-   避免为每个字段写一个 Slot（几十个字段会很难维护）。
-2. **批量写入**：QML 侧组装好 dict 后一次 `saveAll(map)`，
-   只写白名单内的键，防止 QML 侧误写脏数据。
-3. **文件对话框**：QML 没有原生目录/文件选择器，必须由 Python 提供
-   （`pickDirectory()` / `pickFile()`）。这两个是**模态阻塞**调用，
-   Qt 会自行处理事件循环，QML 侧同步拿返回值即可。
+配置按批读写（getAll / saveAll），避免为几十个字段逐个写 Slot；
+saveAll 只写白名单内的键。QML 无原生选择器，pickDirectory / pickFile
+为模态阻塞调用，QML 侧同步取返回值即可。
 """
 
 from __future__ import annotations
@@ -38,8 +33,8 @@ ALLOWED_KEYS = {
     "launcher.enable_ls", "launcher.ls_shortcut", "launcher.ls_start_delay",
     "launcher.player_start_delay", "launcher.fullscreen_settle",
     # 监控
-    "monitor.poll_interval", "monitor.trigger_threshold", "monitor.title_regex",
-    "monitor.exit_player_on_trigger",
+    "monitor.poll_interval", "monitor.mark_progress", "monitor.title_regex",
+    "monitor.exit_player_enabled", "monitor.exit_player_progress",
     # 扫描与匹配
     "scanner.accept_score", "scanner.accept_gap", "scanner.ep_align_order",
     "scanner.extra_show", "scanner.extra_numbering",
@@ -79,8 +74,9 @@ FALLBACKS: dict[str, str] = {
     "launcher.ls_shortcut": "",
     "launcher.fullscreen_settle": "3.0",
     "monitor.poll_interval": "3",
-    "monitor.trigger_threshold": "0.93",
-    "monitor.exit_player_on_trigger": "false",
+    "monitor.mark_progress": "0.9",
+    "monitor.exit_player_enabled": "false",
+    "monitor.exit_player_progress": "0.94",
     # （季数识别 / 多季展示已移除，见 ALLOWED_KEYS 处的说明）
     "scanner.accept_score": "60",
     "scanner.accept_gap": "30",
@@ -111,14 +107,14 @@ FALLBACKS: dict[str, str] = {
 def _to_ini_text(value: Any) -> str:
     """把 QML 传来的值转成 ini 文本。
 
-    **关键**：QML 的 number 一律是 JS number，到了 Python 侧是 float。
-    若直接 `str(9.0)` 会写出 `"9.0"`，之后 `ConfigParser.getint()`
-    解析 `"9.0"` 会抛 ValueError（只认十进制整数），导致读取配置崩掉。
-    因此这里对「整数值的浮点数」做归一：
-        9.0    → "9"
-        0.95   → "0.95"
-        True   → "true"
-        0      → "0"
+    QML 的 number 到 Python 侧是 float，直接 str(9.0) 会写成 "9.0"，
+    之后 ConfigParser.getint() 解析 "9.0" 会抛 ValueError，故整数值的浮点归一为整数文本。
+
+    Args:
+        value: QML 传入的 str / bool / int / float / None。
+
+    Returns:
+        写入 ini 的文本；bool 为 "true"/"false"，float 去掉尾部多余的 0，None 为空串。
     """
     if value is None:
         return ""
@@ -138,7 +134,7 @@ class SettingsBridge(QObject):
 
     # 保存完成（QmlApp 监听后重建依赖配置的服务）
     saved = Signal()
-    # 请求「保存并扫描」
+    # 请求扫描（使用已保存的配置）
     scanRequested = Signal()
 
     def __init__(
@@ -201,20 +197,20 @@ class SettingsBridge(QObject):
 
     @Slot(result=bool)
     def requestScan(self) -> bool:
-        """QML 点「保存并扫描」时调用，交由 QmlApp 触发扫描。"""
+        """QML 点「扫描」时调用，交由 QmlApp 按已保存的配置触发扫描。"""
         self.scanRequested.emit()
         return True
 
     @Slot(str, str, result=str)
     def getValue(self, key: str, fallback: str = "") -> str:
-        """读单个配置项（QML 可调用）。
+        """读取单个配置项，供 QML 调用。
 
-        **为什么需要它**：下面还有个同功能的 `value()`，但它是**普通 Python
-        方法、没加 @Slot** —— QML 调用不了（会抛 TypeError，在
-        `x ? f() : y` 这种三元里异常会被吞掉，表现为"取到的值恒为默认"，
-        极难定位："添加动漫"弹窗里读 Token 恒为空、误判成"没填 Token"）。
+        QML 只能调用 Slot：同功能的 value() 未加 @Slot，QML 调用会抛 TypeError，
+        且在三元表达式中会被吞掉，表现为恒返回默认值；QML 读配置一律走本方法。
 
-        QML 侧要读配置一律走这个 Slot。
+        Args:
+            key: 点号形式的配置键（如 "bangumi.token"）。
+            fallback: 键不存在或读取失败时的默认值。
         """
         return self.value(key, fallback)
 

@@ -331,8 +331,9 @@ Item {
         v["launcher.fullscreen_settle"] = fullscreenSettleField.value
         // 监控
         v["monitor.poll_interval"] = pollIntervalField.value
-        v["monitor.trigger_threshold"] = thresholdField.value
-        v["monitor.exit_player_on_trigger"] = exitPlayerOnTriggerBox.checked
+        v["monitor.mark_progress"] = thresholdField.value
+        v["monitor.exit_player_enabled"] = exitPlayerOnTriggerBox.checked
+        v["monitor.exit_player_progress"] = exitPlayerProgressField.value
         // 扫描
         // 季数识别/多季展示不再由界面提供，故不参与 collect（否则引用已删控件会报错）。
         v["scanner.accept_score"] = acceptScoreField.value
@@ -371,14 +372,29 @@ Item {
         return v
     }
 
+    // 百分比文案：最多保留一位小数（0.925 → 92.5%、0.93 → 93%），避免四舍五入后出现「93% 小于 93%」。
+    function _pct(v) {
+        return String(Math.round(v * 1000) / 10) + "%"
+    }
+
     function save() {
         if (typeof settingsBridge === "undefined" || !settingsBridge) {
             root.statusMessage("设置桥接不可用")
             return false
         }
         // NumberStepper 只在失焦时把输入框文本提交到 value；直接点「保存」不会让它失焦，
-        // 须先把焦点收走，否则刚输入的 0.935 会被存成旧值 0.93。
+        // 须先把焦点收走，否则刚输入的数值会被存成旧值。
         root.forceActiveFocus()
+        if (exitPlayerOnTriggerBox.checked
+                && exitPlayerProgressField.value < thresholdField.value) {
+            exitProgressWarnDialog.open()
+            return false
+        }
+        return root._doSave()
+    }
+
+    // 仅在 settingsBridge 可用时调用（save 已判空；弹窗确认路径同样由 save 打开）。
+    function _doSave() {
         var ok = settingsBridge.saveAll(root.collect())
         root.statusMessage(ok ? "配置已保存" : "配置保存失败（详见日志）")
         if (ok)
@@ -386,9 +402,12 @@ Item {
         return ok
     }
 
-    function saveAndScan() {
-        if (!root.save())
+    // 只扫描，不保存当前表单修改；扫描用 config.ini 里已保存的路径与参数。
+    function scan() {
+        if (typeof settingsBridge === "undefined" || !settingsBridge) {
+            root.statusMessage("设置桥接不可用")
             return
+        }
         settingsBridge.requestScan()
     }
 
@@ -1111,14 +1130,14 @@ Item {
 
                 FormRow {
                     width: parent.width
-                    label: "触发阈值"
-                    hint: "「触发阈值」是做什么的？\n\n"
+                    label: "自动标记进度"
+                    hint: "「自动标记进度」是做什么的？\n\n"
                           + "播放进度达到这个比例时，自动把当前这一集标记为"
                           + "「看过」（并同步到 Bangumi，见上方「自动上传」）。"
-                          + "默认值 0.93 表示看到 93% 就算看完，可按需调整。\n\n"
+                          + "默认值 0.9 表示看到 90% 就算看完，可按需调整。\n\n"
                           + "为什么不是 100%：\n"
                           + "片尾曲、下集预告往往还占几分钟，等真正播完会"
-                          + "错过「看到最后一刻」这种情况；而设成 0.93 左右时，"
+                          + "错过「看到最后一刻」这种情况；而设成 0.9 左右时，"
                           + "通常已经越过正片。越接近 1.0 判定越严格。\n\n"
                           + "暂停在结尾不算：\n"
                           + "只有播放位置仍在向前推进才算达成；暂停不动、"
@@ -1126,7 +1145,7 @@ Item {
                     NumberStepper {
                         id: thresholdField
                         objectName: "thresholdField"
-                        value: root.getFloat("monitor.trigger_threshold", 0.93)
+                        value: root.getFloat("monitor.mark_progress", 0.9)
                         minimum: 0
                         maximum: 1.0
                         step: 0.01
@@ -1137,21 +1156,43 @@ Item {
 
                 FormRow {
                     width: parent.width
-                    label: "达到阈值后"
-                    hint: "开启后，进度达到「触发阈值」时会：\n\n"
-                          + "① 自动标记本集看过（已标过的集不重复标记）；\n"
-                          + "② 关闭 PotPlayer（等同于点它的 ×，会正常收尾）；\n"
-                          + "③ 把本软件提到最前，接着挑下一集。\n\n"
-                          + "默认关闭：到达阈值但还想把片尾看完很常见，"
+                    label: "退出播放器"
+                    hint: "开启后，进度达到「退出播放器进度」时会：\n\n"
+                          + "① 关闭 PotPlayer（等同于点它的 ×，会正常收尾）；\n"
+                          + "② 把本软件提到最前，接着挑下一集。\n\n"
+                          + "与「自动标记进度」相互独立：达到「自动标记进度」只标记看过，"
+                          + "关闭播放器要等进度达到「退出播放器进度」（默认 0.94，即 94%）。\n\n"
+                          + "重看已经看过的集也会生效（已标过的集不会重复标记）。\n\n"
+                          + "默认关闭：到达进度但还想把片尾看完很常见，"
                           + "关掉播放器应由你决定。"
                     CheckBoxLine {
                         id: exitPlayerOnTriggerBox
                         objectName: "exitPlayerOnTriggerBox"
                         checked: root.getBool(
-                            "monitor.exit_player_on_trigger", false)
+                            "monitor.exit_player_enabled", false)
                         text: checked
                               ? "退出播放器并把本软件显示到最前"
                               : "已关闭（只标记看过，不退出播放器）"
+                    }
+                }
+
+                FormRow {
+                    width: parent.width
+                    label: "退出播放器进度"
+                    // 开关关闭时整行置灰但保留显示；值仍随 collect() 保存，重开开关后原值还在。
+                    enabled: exitPlayerOnTriggerBox.checked
+                    hint: "播放进度达到这个比例时，关闭 PotPlayer 并把本软件提到最前。\n\n"
+                          + "默认值 0.94 表示看到 94% 就关闭播放器，可按需调整。\n\n"
+                          + "注意：若小于「自动标记进度」，播放器会在本集被标记为看过之前"
+                          + "就关闭，这一集可能不会被标记看过 —— 保存设置时会弹窗提醒。"
+                    NumberStepper {
+                        id: exitPlayerProgressField
+                        objectName: "exitPlayerProgressField"
+                        value: root.getFloat("monitor.exit_player_progress", 0.94)
+                        minimum: 0
+                        maximum: 1.0
+                        step: 0.01
+                        decimals: 3
                     }
                 }
             }
@@ -1584,6 +1625,66 @@ Item {
     }
 
 
+    // ==================== 退出播放器进度过小的提醒弹窗 ====================
+    Dialog {
+        id: exitProgressWarnDialog
+        objectName: "exitProgressWarnDialog"
+        modal: true
+        anchors.centerIn: parent
+        width: 480
+        padding: Theme.spacingXl
+        title: "退出播放器进度过小"
+
+        background: Rectangle {
+            color: Theme.surfaceBg
+            border.width: Theme.lineThin
+            border.color: Theme.border
+            radius: Theme.radiusMd
+        }
+
+        contentItem: Column {
+            width: parent.width
+            spacing: Theme.spacingMd
+
+            Text {
+                width: parent.width
+                text: "「退出播放器进度」（"
+                      + root._pct(exitPlayerProgressField.value) + "）"
+                      + "小于「自动标记进度」（"
+                      + root._pct(thresholdField.value) + "）。\n\n"
+                      + "这样播放器会在本集被标记为看过之前就关闭，"
+                      + "这一集可能不会被标记看过。\n\n"
+                      + "建议把「退出播放器进度」调得不低于「自动标记进度」，"
+                      + "或点「返回修改」。"
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontMd
+                lineHeight: 1.4
+                wrapMode: Text.WordWrap
+            }
+
+            Row {
+                anchors.right: parent.right
+                spacing: Theme.spacingMd
+
+                AppButton {
+                    objectName: "exitProgressWarnCancelBtn"
+                    text: "返回修改"
+                    variant: "primary"
+                    onClicked: exitProgressWarnDialog.close()
+                }
+
+                AppButton {
+                    objectName: "exitProgressWarnAcceptBtn"
+                    text: "仍然保存"
+                    onClicked: {
+                        exitProgressWarnDialog.close()
+                        root._doSave()
+                    }
+                }
+            }
+        }
+    }
+
     // ==================== 底部操作栏（固定，不随滚动）====================
     // 只让按钮自身成为浮层，不铺整条全宽实色背景。
     Row {
@@ -1596,12 +1697,13 @@ Item {
         spacing: Theme.spacingMd
 
         AppButton {
-            text: "保存并扫描"
+            text: "扫描"
             variant: "primary"
-            onClicked: root.saveAndScan()
+            onClicked: root.scan()
         }
         AppButton {
             text: "保存"
+            variant: "primary"
             onClicked: root.save()
         }
     }

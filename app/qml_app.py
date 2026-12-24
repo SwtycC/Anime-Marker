@@ -184,7 +184,7 @@ class QmlApp:
 
         # 配置保存后重建依赖配置的服务
         self.settings_bridge.saved.connect(self._rebuild_services)
-        # 「保存并扫描」按钮
+        # 「扫描」按钮
         self.settings_bridge.scanRequested.connect(self._on_scan_requested)
 
     # ---------- RSS 下载 ----------
@@ -253,13 +253,13 @@ class QmlApp:
             log.warning("「在看」列表刷新失败：%s", e)
 
     @Slot(float)
-    def _on_player_raise_requested(self, threshold: float) -> None:
-        """把主窗口提到最前（达到阈值、按设置退出播放器后调用）。
+    def _on_player_raise_requested(self, progress: float) -> None:
+        """把主窗口提到最前（达到退出播放器进度、按设置退出播放器后调用）。
 
         播放器仍在前台时 SetForegroundWindow 会被拒，先 BringWindowToTop；
-        窗口最小化时先还原。`threshold` 是实际生效的阈值（0~1），用于日志。
+        窗口最小化时先还原。`progress` 是实际生效的退出播放器进度（0~1），用于日志。
         """
-        pct = f"{float(threshold) * 100:g}%"
+        pct = f"{float(progress) * 100:g}%"
         win = self.window
         if win is None:
             return
@@ -276,9 +276,10 @@ class QmlApp:
         try:
             # Qt 自己的激活再兜一层（也能处理最小化之外的窗口状态）
             win.requestActivate()
-            log.info("达到阈值（%s）：已将主窗口提到最前（hwnd=%s）", pct, hwnd)
+            log.info("达到退出播放器进度（%s）：已将主窗口提到最前（hwnd=%s）",
+                     pct, hwnd)
         except Exception as e:          # pragma: no cover - 防御性
-            log.warning("把主窗口提到最前失败（阈值 %s）：%s", pct, e)
+            log.warning("把主窗口提到最前失败（退出进度 %s）：%s", pct, e)
 
     @Slot(int)
     def _on_playback_stopped(self, subject_id: int) -> None:
@@ -390,7 +391,7 @@ class QmlApp:
             log.warning("扫描后自动同步「在看 / 动态」失败（可手动刷新）: %s", e)
 
     def _on_scan_requested(self) -> None:
-        """设置页点「保存并扫描」。"""
+        """设置页点「扫描」：按配置里已保存的路径与匹配参数触发扫描。"""
         if self.scanner_bridge.running:
             log.info("扫描进行中，忽略本次请求")
             return
