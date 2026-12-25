@@ -1,12 +1,11 @@
 """SQLite 数据访问层。
 
-- 标准库 sqlite3，check_same_thread=False + 线程锁
-- 对外只暴露仓储方法，UI 不直接操作 SQL
-- meta 表存 schema_version，便于后续迁移
+对外只暴露仓储方法，UI 不直接操作 SQL；meta 表存 schema_version 供迁移。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -22,27 +21,9 @@ log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 17
 
-#: 「把收藏缓存里已知的状态写回 `subjects.collect_type`」的那条 SQL。
-#:
-#: 两个调用点用**同一条语句**（收藏同步落缓存时、v10 迁移回填旧库），
-#: 抽成常量避免哪天只改一处。
-#: 只覆盖"缓存里有对应行"的条目：没行 = 不知道（未收藏 / 从没同步过），
-#: 不能据此判定"未收藏"（见 cached_collect_type 的说明）。
-#:
-#: **别拿"本次同步的时刻"来比**：
-#: `local_at` 永远是过去的时刻、同步时刻永远是现在，比出来恒成立 ——
-#: 只有"本地写入恰好与同步落在同一个时钟秒内"才拦得住，等于形同虚设。
-#: **也别拿 `updated_at` 来比**：那一列每次整表同步都被刷成"本次写入
-#: 时刻"，同样恒成立。
-#: 只有 `collection_updated_at` 是**跟着数据走**的：用户真在网页/手机上
-#: 改过，它就变新，覆盖照常发生（这正是要的效果，不能挡住）。
-#:
-#: 三种"未知"一律按旧行为**放行覆盖**（宁可覆盖，也别凭空卡住同步）：
-#:     local_at 为空              → 本地从没显式设过，缓存说了算
-#:     collection_updated_at 为空 → 老库 / 服务端没给，无从比较
-#:     两者解析不出时间            → 同上
-#: 比较用 `datetime()` 而不是字符串：两侧时区偏移可能不同（服务端固定
-#: 带 +08:00，本地是机器时区），字符串比大小在跨时区时是错的。
+#: 把收藏缓存里的状态写回 `subjects.collect_type`（同步与 v10 迁移共用）。
+#: 仅当 `collection_updated_at` 晚于本地 `local_at` 时保留本地显式值；
+#: 任一时间为空按未知处理照旧覆盖；用 `datetime()` 比较因两侧时区可能不同。
 _COLLECT_TYPE_BACKFILL_SQL = """
 UPDATE subjects
    SET collect_type = (
@@ -57,14 +38,8 @@ UPDATE subjects
                    AND datetime(c.collection_updated_at) < datetime(c.local_at)))
 """
 
-#: 「本地有状态、收藏缓存里却没有它」的**已匹配**条目 → 清成"未知"。
-#:
-#: **只用在同步路径**（`replace_inprogress_cache` 第 ② 步）：那里的缓存
-#: 是刚拉下来的全量，所以"名单里没有"就是"服务端没有"这个判据成立。
-#: **不要拿它做启动对齐**（试过、已撤）：启动时的缓存可能是几天前的，
-#: 拿它去清会把用户刚在网站上新标的状态（详情页回查写进本地、缓存还没
-#: 同步到）一起清掉。
-#: 只动已匹配条目：未匹配条目的状态只可能来自用户手动标记。
+#: 已匹配但不在收藏缓存里的条目 → 本地状态清为未知。
+#: 只用于同步路径（缓存是刚拉的全量）；不可用于启动对齐，旧缓存会误清新状态。
 _COLLECT_TYPE_CLEAR_STALE_SQL = """
 UPDATE subjects
    SET collect_type = 0
@@ -88,16 +63,16 @@ CREATE TABLE IF NOT EXISTS subjects (
     cover_path   TEXT,
     total_eps    INTEGER,
     folder_path  TEXT,
-    series_name  TEXT,                       -- 所属系列（用于聚合展示）
-    aliases      TEXT,                       -- infobox 别名，用换行分隔（见下方注释）
+    series_name  TEXT,                       -- 所属系列（聚合展示用）
+    aliases      TEXT,                       -- infobox 别名，换行分隔
     studio       TEXT,                       -- 动画制作公司（规范名，见 bangumi_api.STUDIO_ALIASES）
-    ep_align     TEXT,                       -- 集数对应方式：''=按号（默认）/'order'=按顺序（可能不准）
-    collect_type INTEGER,                    -- Bangumi 收藏状态：0/NULL=未知，1想看 2看过 3在看 4搁置 5抛弃
+    ep_align     TEXT,                       -- 集数对应方式：''=按号 / 'order'=按顺序（可能不准）
+    collect_type INTEGER,                    -- 收藏状态：0/NULL=未知，1想看 2看过 3在看 4搁置 5抛弃
     match_state  TEXT DEFAULT 'auto',        -- auto / manual / pending
     updated_at   TEXT,
-    score        REAL,                       -- Bangumi 评分 0~10（v16，海报墙排序用）
-    air_date     TEXT,                       -- 首播日期 YYYY-MM-DD（v16，海报墙排序用）
-    rank         INTEGER                     -- Bangumi 站内排名 1,2,3…（v17，越小越好；0/NULL=未排名）
+    score        REAL,                       -- Bangumi 评分 0~10
+    air_date     TEXT,                       -- 首播日期 YYYY-MM-DD
+    rank         INTEGER                     -- 站内排名，越小越好；0/NULL=未排名
 );
 
 CREATE TABLE IF NOT EXISTS episodes (
@@ -122,10 +97,8 @@ CREATE TABLE IF NOT EXISTS watch_log (
     created_at TEXT
 );
 
--- F18：在看列表缓存（离线降级 / 首屏秒开）
---
--- 命名遗留：表名/属性名仍带 "inprogress"，但**语义已改为「看过」**
--- （collect_type = 2）。详见 bridges/inprogress.py 顶部说明。
+-- 收藏缓存（离线降级 / 首屏秒开）。
+-- 命名遗留：仍叫 inprogress，语义已是「看过」（collect_type=2）。
 CREATE TABLE IF NOT EXISTS inprogress_cache (
     bangumi_id   INTEGER PRIMARY KEY,
     name         TEXT,
@@ -134,36 +107,22 @@ CREATE TABLE IF NOT EXISTS inprogress_cache (
     ep_status    INTEGER,
     total_eps    INTEGER,
     collect_type INTEGER,
-    updated_at   TEXT,   -- **缓存写入时间**（本次拉取的时刻），用于判断缓存新鲜度
-    collection_updated_at TEXT, -- **Bangumi 的收藏最后修改时间**（用户何时看完），
-                                -- 用于「最近 N 部」排序，见 §5.12.11.5
-    local_at     TEXT    -- **本地显式设置该状态**的时刻（v15，见下）
-                                -- 只由 set_subject_collect_type 写，整表同步**不动它**。
-                                -- 回填时用它判"本地是不是更新"（见 _COLLECT_TYPE_BACKFILL_SQL）；
-                                -- NULL = 从没在本程序里改过这个状态。
+    updated_at   TEXT,   -- 本次拉取时刻（缓存新鲜度）
+    collection_updated_at TEXT, -- Bangumi 收藏修改时间（最近 N 部排序用）
+    local_at     TEXT    -- 本地显式设置状态的时刻；仅 set_subject_collect_type 写，
+                         -- 整表同步保留；NULL=本地从未改过
 );
 
--- F20：Bangumi 集级观看记录（「动态」页的时间线数据源）
---
--- 来源：`GET /v0/users/-/collections/{subject_id}/episodes`
--- 每条对应该用户标记为「看过」的一集，带该集的标记时间。
---
--- 为什么要单独一张表（而不是从 inprogress_cache 推）：
--- `inprogress_cache` 只有**动漫级**的 `updated_at`（最后修改收藏的时间），
--- 拿不到"第几集是什么时候看的"。而「动态」页要的正是集级粒度
--- （对应 Bangumi 网页的「看过 ep.5 TV取材 · 5天12小时前」）。
---
--- 拉取成本：每部动漫一次请求。因此**按需增量同步** —— 同步过且收藏没变
--- 的条目不再重复请求，判据见 ep_sync_state 与 bridges/inprogress.py 的
--- `sync_candidates()`。
+-- Bangumi 集级观看记录（「动态」页时间线数据源）。
+-- 来源 GET /v0/users/-/collections/{subject_id}/episodes；每部一次请求，按需增量同步。
 CREATE TABLE IF NOT EXISTS watched_episodes (
     bangumi_ep_id INTEGER PRIMARY KEY,   -- Bangumi 的 episode id
-    subject_id    INTEGER,               -- 本地 subjects.id（可为空，未入库时）
+    subject_id    INTEGER,               -- 本地 subjects.id（可为空）
     bangumi_id    INTEGER,               -- Bangumi 条目 id
-    subject_name  TEXT,                  -- 冗余存名字，避免 JOIN 失败时丢显示
+    subject_name  TEXT,                  -- 冗余名字，避免 JOIN 失败丢显示
     ep_index      REAL,                  -- 集序号（sort）
     ep_name       TEXT,                  -- 集标题
-    watched_at    TEXT                   -- 该集被标记「看过」的时间（ISO）
+    watched_at    TEXT                   -- 标记「看过」的时间（ISO）
 );
 
 CREATE INDEX IF NOT EXISTS idx_watched_ep_time
@@ -171,42 +130,20 @@ CREATE INDEX IF NOT EXISTS idx_watched_ep_time
 CREATE INDEX IF NOT EXISTS idx_watched_ep_subject
     ON watched_episodes(bangumi_id);
 
--- F20：集级记录的**同步水位**（每个条目一行）—— 决定"这次要重新拉哪几部"
---
--- 为什么单独一张表、而不是给 inprogress_cache 加列：
--- `replace_inprogress_cache()` 是**整表 DELETE + INSERT**（每次刷新收藏列表
--- 都重建），加在那里的水位行会被一起抹掉。水位必须比收藏缓存活得更久。
---
--- 为什么不用"该部在 watched_episodes 里一行都没有"来反推待同步：
--- 那样对"请求成功但确实没有逐集标记"的条目（很常见：只标了整部状态、
--- 剧场版）会**每次刷新都重拉**，形成死循环。水位行只在**请求成功**时写，
--- 成功的 0 行也是终态答案；请求失败不写 → 下次自然重试。
---
--- 注意 `collection_updated_at` 存的是**原始字段值**，不能用
--- `_collection_time()` 的兜底值（那个会回落到本次拉取时刻，每次都变，
--- 会让该部每次刷新都重拉）。详见 bridges/inprogress.py 的 sync_key()。
+-- 集级记录的同步水位（每条目一行，决定下次重拉哪几部）。
+-- 独立建表因缓存会整表重建；只在请求成功时写入，0 行也是终态避免重拉。
+-- collection_updated_at 存原始字段（不能用兜底值，否则每次刷新都变）。
 CREATE TABLE IF NOT EXISTS ep_sync_state (
     bangumi_id            INTEGER PRIMARY KEY,
-    collection_updated_at TEXT,     -- 同步时刻 inprogress_cache 里的原始收藏修改时间
-    ep_status             INTEGER,  -- 同步时刻的 ep_status（"看到第几话"）
-    ep_rows               INTEGER,  -- 本次写入的行数（仅诊断，不参与判定）
+    collection_updated_at TEXT,     -- 同步时刻缓存里的原始收藏修改时间
+    ep_status             INTEGER,  -- 同步时刻的 ep_status（看到第几话）
+    ep_rows               INTEGER,  -- 本次写入行数（仅诊断）
     synced_at             TEXT      -- 同步时刻（本地 ISO）
 );
 
--- F19：RSS 订阅源
---
--- 绑定的两列（v10 起）：
---   local_subject_id —— **本地 subjects.id**，订阅绑定条目的**权威标识**
---   bangumi_id       —— 冗余存一份 Bangumi 条目 ID
---
--- **为什么以 local_subject_id 为准**：早期只有
--- `bangumi_id`，于是**未匹配 Bangumi 的条目根本无法绑定** ——
--- `linkSubject` 里有一道 `if not subj.bangumi_id: 拒绝`。而"没填 Token"
--- 或"匹配没成功"的本地条目恰恰是最常见的，"全部下载 + 从订阅源新建条目"
--- 这条链路上建出来的都是这种条目，结果就是"新建成功了却绑不上"。
--- 本地主键是更根本的标识（`bangumi_id` 只是它的一个可选属性），改用它
--- 之后两类条目都能绑定；`bangumi_id` 保留为**冗余**，因为判新逻辑
--- （rss_matcher）拿它跟 Bangumi 的集数对齐更直接，不必每次 JOIN。
+-- RSS 订阅源。
+-- local_subject_id 是本地权威绑定（未匹配 Bangumi 的条目也能绑）；
+-- bangumi_id 仅冗余，供 rss_matcher 按其判新对齐。
 CREATE TABLE IF NOT EXISTS rss_sources (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     name             TEXT,
@@ -215,41 +152,17 @@ CREATE TABLE IF NOT EXISTS rss_sources (
     bangumi_id       INTEGER,                -- 冗余：Bangumi 条目 ID（可为空）
     enabled          INTEGER DEFAULT 1,
     rule             TEXT DEFAULT 'new_only',
-    -- v12：标题过滤（**纯过滤，不参与判新**）
-    --   must_include —— 逗号/换行分隔，**全部**命中才下载
-    --   must_exclude —— 任一命中即**跳过**
-    -- 用途：同一站点一个订阅里混着不同字幕组/版本时，用它筛掉不想要的。
-    must_include     TEXT DEFAULT '',
-    must_exclude     TEXT DEFAULT '',
-    -- v13：是否**已保存过下载器设置**（0 = 没配过）。
-    --
-    -- 没配过下载器的订阅，检查时**只记录不下发**
-    -- （避免用户还没想清楚过滤规则/保存位置，一加订阅就被下一堆东西到默认目录）。
-    --
-    -- 为什么单独一列而不是"看 must_include 是否为空"：用户可能**就是**
-    -- 不想过滤（两个框都留空），那也是一种有效的保存结果，不能因此
-    -- 判成"没配过"。
-    downloader_saved INTEGER DEFAULT 0,
-    -- v12：下载到「指定条目的目录」。
-    --   save_subject_id —— 要存到哪个**本地条目**的目录下（NULL = 用
-    --                      qBittorrent 的全局设置，不干预）
-    -- 下发时把该条目所在的目录交给 qBittorrent 当 save_path。
-    -- **注意**：存在这里的是"意图"，实际路径在下发那一刻由
-    -- `_resolve_save_path` 现算（目录可能被移动过）。
-    save_subject_id  INTEGER,
+    must_include     TEXT DEFAULT '',         -- 标题必须全部命中（逗号/换行分隔）
+    must_exclude     TEXT DEFAULT '',         -- 标题任一命中即跳过
+    downloader_saved INTEGER DEFAULT 0,       -- 1=已保存下载器设置；0 时只记录不下发
+    save_subject_id  INTEGER,                 -- 保存到该本地条目目录（NULL=用 qB 全局设置）
     last_poll_at     TEXT,
     last_error       TEXT,
     created_at       TEXT
 );
 
--- F19：下载记录（判新第三层 + 状态回查）
---
--- `last_error`（v11 起）记录**这一条为什么失败**。
---
--- **为什么必须落库**：早期失败原因只 append 到 `PollSummary.errors`（内存里的
--- 临时列表，轮询一结束就没了），界面只能看到一个「失败 10」的计数 ——
--- 用户完全不知道是"qBittorrent 没开"、"密码错"还是"磁力链失效"。
--- 落库后每条记录各自带原因，界面能直接显示（也能事后追溯）。
+-- 下载记录（判新第三层 + 状态回查）。
+-- last_error 落库失败原因，供界面逐条显示与事后追溯。
 CREATE TABLE IF NOT EXISTS download_history (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     source_id     INTEGER REFERENCES rss_sources(id) ON DELETE CASCADE,
@@ -260,7 +173,7 @@ CREATE TABLE IF NOT EXISTS download_history (
     torrent_hash  TEXT,
     status        TEXT DEFAULT 'pending',
     last_error    TEXT,                      -- 失败原因（成功时为空串）
-    scanned_at    TEXT,                      -- 下完自动扫描的时刻（NULL=还没扫；见迁移 v14）
+    scanned_at    TEXT,                      -- 下完自动扫描时刻（NULL=还没扫）
     created_at    TEXT,
     updated_at    TEXT
 );
@@ -269,24 +182,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_download_source_ep
     ON download_history(source_id, ep_index);
 CREATE INDEX IF NOT EXISTS idx_download_hash ON download_history(torrent_hash);
 
--- 条目标签（详情页展示 + 用户编辑）
---
--- 来源两路：① 扫描 / 手动匹配时从 Bangumi subject 响应存入**前 10 个**
--- （source='api'，pos 记接口原始顺序 = 打此 tag 的人数降序）；
--- ② 用户在详情页手动添加（source='user'）。
---
--- `deleted` 只对 api tag 有意义：用户删掉的接口 tag **不物理删除**，
--- 而是置删除标记 —— 再次进入编辑时仍以置灰形态可见、可恢复
--- （接口行为：删了就"不再展示"，但不是永远找不回来）。
--- user tag 删除即物理删除（用户自己加的，没"恢复原状"可言）。
---
--- 主键 (subject_id, name)：同一部不会出现同名 tag 两个来源。
--- 重扫时的覆盖策略见 replace_subject_tags（保留 deleted 标记）。
+-- 条目标签（详情页展示 + 用户编辑）。
+-- api=接口前 10 个 tag（pos 为接口原始顺序）；user=用户添加。
+-- api tag 删除仅置 deleted=1（可恢复），user tag 删除即物理删除。
 CREATE TABLE IF NOT EXISTS subject_tags (
     subject_id INTEGER NOT NULL,
     name       TEXT NOT NULL,
-    source     TEXT NOT NULL DEFAULT 'api',  -- api=接口带来 / user=用户添加
-    pos        INTEGER NOT NULL DEFAULT 0,   -- 排序：api 按接口顺序(0~9)，user 从 100 起
+    source     TEXT NOT NULL DEFAULT 'api',
+    pos        INTEGER NOT NULL DEFAULT 0,   -- api 按接口顺序(0~9)，user 从 100 起
     deleted    INTEGER NOT NULL DEFAULT 0,   -- 1=用户已删除（仅 api tag 使用）
     PRIMARY KEY (subject_id, name)
 );
@@ -310,22 +213,11 @@ class Subject:
     studio: str
     match_state: str
     updated_at: str
-    # 集数对应方式（v7+）：'' / NULL = 按号（默认）；'order' = 按顺序配对。
-    # 带默认值：旧调用方按位置构造不受影响，Subject(**dict(row)) 也能对上。
-    ep_align: str = ""
-    # Bangumi 收藏状态（v9+）：0/NULL = 未知，1 想看 / 2 看过 / 3 在看 /
-    # 4 搁置 / 5 抛弃。详情页那排状态选择器的当前选中项就取它。
-    # 带默认值（同上）：旧调用方按位置构造不受影响。
-    collect_type: int = 0
-    # Bangumi 评分 0~10（v16+，海报墙「按评分」排序用）。
-    # None = 还没拉到（旧库 / 未匹配 Bangumi），排序时排最后。
-    score: Optional[float] = None
-    # 首播日期 'YYYY-MM-DD'（v16+，海报墙「按日期」排序用）。
-    # 空串 / None = 未知，排序时排最后。
-    air_date: Optional[str] = None
-    # Bangumi 站内排名（v17+，海报墙「按评分」排序的主依据）。
-    # None / 0 = 未排名（收藏人数太少时 Bangumi 不给名次），排序时排最后。
-    rank: Optional[int] = None
+    ep_align: str = ""                       # ''=按号 / 'order'=按顺序配对
+    collect_type: int = 0                    # 0/NULL=未知，1想看 2看过 3在看 4搁置 5抛弃
+    score: Optional[float] = None            # Bangumi 评分 0~10；None 排序排最后
+    air_date: Optional[str] = None           # 首播日期 YYYY-MM-DD；空/None 排最后
+    rank: Optional[int] = None               # 站内排名，越小越好；None/0 排最后
 
 
 @dataclass
@@ -339,9 +231,7 @@ class Episode:
     watched: bool
     watch_progress: float
     watched_at: str
-    # 非正片的显示标签（`SP01` / `OVA01` / `NCOP3` / `WEB予告 #01`…）。
-    # 正片为空串。带默认值：旧库该列为 NULL，`Episode(**dict(row))` 也能对上。
-    ep_label: str = ""
+    ep_label: str = ""                       # 非正片显示标签（SP01/OVA01…）；正片为空串
 
 
 @dataclass
@@ -358,7 +248,7 @@ class TimelineEntry:
 
 @dataclass
 class InProgressItem:
-    """F18：在看列表缓存条目。"""
+    """收藏缓存条目（命名遗留，语义见 inprogress_cache 表）。"""
 
     bangumi_id: int
     name: str
@@ -368,26 +258,14 @@ class InProgressItem:
     total_eps: int
     collect_type: int
     updated_at: str
-    # Bangumi 给的最后修改收藏时间（用户何时"看完"）。与 updated_at 不同：
-    # updated_at 是**我们拉取的时刻**（整批相同），本字段逐条不同。
-    # 「最近 N 部」按它排序才有意义，见 bridges/inprogress.py。
-    # 老库迁移后为 NULL，下次拉取补齐。
-    collection_updated_at: Optional[str] = None
-    #: 本地**显式设置**该状态（详情页选择器 / 自动完结）的时刻（v15）。
-    #: 只有"谁更新"的判定用它（见 _COLLECT_TYPE_BACKFILL_SQL）；
-    #: 本数据类只是照单全收，界面不关心它。
-    local_at: Optional[str] = None
-    # 运行时填充（不落库）
-    local_subject_id: Optional[int] = None
+    collection_updated_at: Optional[str] = None  # Bangumi 收藏修改时间（最近 N 部排序）
+    local_at: Optional[str] = None               # 本地显式设置状态时刻，仅用于新旧判定
+    local_subject_id: Optional[int] = None       # 运行时填充，不落库
 
 
 @dataclass
 class EpSyncState:
-    """F20：某条目集级记录的同步水位（见 ep_sync_state 表）。
-
-    三个字段都取**上一次成功同步时**的快照值，用于与当前收藏缓存比对，
-    判断"这部要不要重新拉"。`synced_at` 供超期兜底（见 sync_candidates）。
-    """
+    """某条目集级记录的同步水位快照。"""
 
     bangumi_id: int
     collection_updated_at: str
@@ -398,32 +276,19 @@ class EpSyncState:
 
 @dataclass
 class RssSource:
-    """F19：RSS 订阅源。
-
-    绑定的两个字段（v10 起）：
-        local_subject_id —— 本地 subjects.id，**权威绑定标识**
-        bangumi_id       —— 冗余的 Bangumi 条目 ID（未匹配时为空）
-
-    带默认值：旧调用方按位置构造不受影响，`RssSource(**dict(row))` 也能对上。
-    """
+    """RSS 订阅源；local_subject_id 为本地权威绑定，bangumi_id 仅冗余。"""
 
     id: int
     name: str
     url: str
-    # 见类说明：默认 None 让"老库迁移后还没补绑定"的行也能构造。
-    # 顺序与 `rss_sources` 表一致（local_subject_id 在 bangumi_id 之前），
-    # 便于对照；构造走关键字参数，顺序其实不影响。
     local_subject_id: Optional[int] = None
     bangumi_id: Optional[int] = None
     enabled: bool = True
     rule: str = "new_only"
-    # v12：标题过滤（纯过滤，不参与判新；空串 = 不过滤）
-    must_include: str = ""
+    must_include: str = ""                    # 标题过滤，空串=不过滤
     must_exclude: str = ""
-    # v12：下载到哪个**本地条目**的目录（None = 不干预，用 qB 全局设置）
-    save_subject_id: Optional[int] = None
-    # v13：下载器是否已保存过（"启用开关"；见建表处说明）
-    downloader_saved: bool = False
+    save_subject_id: Optional[int] = None     # None=用 qB 全局设置
+    downloader_saved: bool = False            # 未保存下载器设置时只记录不下发
     last_poll_at: str = ""
     last_error: str = ""
     created_at: str = ""
@@ -431,11 +296,7 @@ class RssSource:
 
 @dataclass
 class DownloadRecord:
-    """F19：下载记录。
-
-    `last_error`（v11 起）是该条**失败的原因**（成功时为空串）——
-    带默认值，让旧调用方与迁移前的老行都能构造。
-    """
+    """下载记录；last_error 为失败原因（成功时为空串）。"""
 
     id: int
     source_id: int
@@ -445,15 +306,14 @@ class DownloadRecord:
     magnet: str
     torrent_hash: str
     status: str
-    #: 该条**因下载完成而触发过自动扫描**的时刻（NULL/空 = 还没扫过）。
-    #: 用来跨会话去重，避免每次启动都重扫一遍已下完的任务（见迁移 v14 的说明）。
-    scanned_at: Optional[str] = None
+    scanned_at: Optional[str] = None          # 下载完成后自动扫描时刻（NULL=还没扫过）
     created_at: str = ""
     updated_at: str = ""
     last_error: str = ""
 
 
 def _now() -> str:
+    """返回带本地时区偏移的 ISO 时间字符串。"""
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
@@ -461,6 +321,7 @@ class Database:
     """SQLite 仓储。线程安全。"""
 
     def __init__(self, path: Path | None = None) -> None:
+        """打开数据库并完成建表与增量迁移。"""
         self.path = path or database_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
@@ -471,6 +332,7 @@ class Database:
 
     # ---------- schema ----------
     def _init_schema(self) -> None:
+        """执行建表脚本、跑增量迁移并写回 schema_version。"""
         with self._lock, self._conn:
             self._conn.executescript(SCHEMA_SQL)  # 全部 IF NOT EXISTS，旧库增量补齐
             cur = self._conn.execute(
@@ -487,24 +349,11 @@ class Database:
             )
 
     def _migrate(self, old_version: int) -> None:
-        """增量迁移：只做加法（新增列），不破坏既有数据。
+        """逐项自查列后补齐，只做加法迁移；版本号错乱也能自愈。
 
-        **每个步骤都自己查列是否存在**，不依赖"版本号到了就跳过"。
-        原因：早期只在方法开头做一次
-        `if old_version >= SCHEMA_VERSION: return`，于是**版本号一旦
-        领先于真实表结构，后面的迁移就永远不会执行**。
-
-        现在 guard 只保留"完全没升级"的快路径，**每个步骤都按 PRAGMA
-        自查**：列在就跳过该步。这样即使版本号错乱也能自愈，代价是每次
-        启动多几次 PRAGMA 查询（微秒级，可忽略）。
-
-        `old_version` 参数保留仅用于日志/兼容既有调用签名。
+        old_version 仅用于快路径判断与日志。
         """
-        # **各表的列集合在这里一次性取好**：
-        # 每个迁移步骤各自 inline `PRAGMA table_info` 容易写漏 ——
-        # v12 那段一开始直接用了 `rss_cols`，但那个变量是在**下面的**
-        # v10 段落里才定义的，于是启动时 `_migrate` 直接 NameError
-        # （整个程序起不来）。统一在开头取好，后面所有步骤复用。
+        # 列集合统一在开头取好并复用，避免某步引用未定义的变量。
         rss_cols = {
             r["name"]
             for r in self._conn.execute("PRAGMA table_info(rss_sources)")
@@ -514,18 +363,15 @@ class Database:
             for r in self._conn.execute("PRAGMA table_info(download_history)")
         }
 
-        # v3：subjects 新增 series_name（聚合展示用）
+        # subjects.series_name（聚合展示用）
         cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(subjects)")
         }
         if "series_name" not in cols:
             log.info("迁移：subjects 增加 series_name 列")
             self._conn.execute("ALTER TABLE subjects ADD COLUMN series_name TEXT")
-        # v3：subjects.bangumi_id 允许为空（pending 条目无 Bangumi ID）
-        # SQLite 无法直接改列约束，旧库保持原样即可（NULL 仍可插入）
-        # v4：inprogress_cache 新增 collection_updated_at（Bangumi 的收藏
-        # 修改时间）。旧库该列为 NULL，下一次拉取会整表重写补齐；
-        # 在此之前排序回落到 updated_at（COALESCE），不会报错。
+        # bangumi_id 允许为空（pending 条目无 ID）；SQLite 无法改列约束，旧库保持原样。
+        # inprogress_cache.collection_updated_at：旧库为 NULL，下次拉取补齐，此前排序回落。
         cols = {
             r["name"]
             for r in self._conn.execute("PRAGMA table_info(inprogress_cache)")
@@ -536,41 +382,22 @@ class Database:
                 "ALTER TABLE inprogress_cache"
                 " ADD COLUMN collection_updated_at TEXT"
             )
-        # v5：subjects 新增 aliases（Bangumi infobox 的别名，换行分隔）。
-        #
-        # 旧库该列为 NULL —— 不影响使用：别名只在**匹配阶段**用（在内存里
-        # 参与打分，见 matcher.score_subject），本地这列只服务于"按别名搜
-        # 已入库条目"。已入库的旧条目不重扫就没有别名，这是可接受的降级。
+        # infobox 别名（换行分隔）；旧库为 NULL，重扫后才有。
         cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(subjects)")
         }
         if "aliases" not in cols:
             log.info("迁移：subjects 增加 aliases 列")
             self._conn.execute("ALTER TABLE subjects ADD COLUMN aliases TEXT")
-        # v6：subjects 新增 studio（动画制作公司，规范名）。
-        #
-        # 旧库该列为 NULL —— 与 aliases 同样是"不重扫就没有"的降级：
-        # 公司名来自扫描时的搜索响应（infobox / tag，零额外请求），
-        # 也可以之后进一次详情页补上（见 LibraryBridge.requestTagFetch）。
+        # 动画制作公司（规范名）；旧库为 NULL，重扫或进详情页可补。
         if "studio" not in cols:
             log.info("迁移：subjects 增加 studio 列")
             self._conn.execute("ALTER TABLE subjects ADD COLUMN studio TEXT")
-        # v7：subjects 新增 ep_align（集数对应方式标记）。
-        #
-        # 'order' = 该条目的集数是**按顺序**与官方配对的（官方序号与本地
-        # 文件编号完全对不上、但数量一致时的兜底，见 scanner._align_by_order）
-        # —— 这种对应没有按号匹配可靠，详情页打开时会弹黄色提示提醒用户。
-        # 旧库该列为 NULL，与 '' 同义（按号对应），无降级问题。
+        # 'order'=集数按顺序与官方配对（不可靠，详情页会提示）；NULL 与 '' 同义。
         if "ep_align" not in cols:
             log.info("迁移：subjects 增加 ep_align 列")
             self._conn.execute("ALTER TABLE subjects ADD COLUMN ep_align TEXT")
-        # v12：rss_sources 新增标题过滤与"下载到指定条目目录"。
-        #
-        # 见建表处各列的说明。三个列都**允许为空/空串**：
-        #   must_include / must_exclude 空串 = 不过滤（旧行为）
-        #   save_subject_id 为 NULL = 用 qBittorrent 的全局保存路径
-        #
-        # 每步自查列（不依赖版本号，同 v10/v11 的说明）。
+        # 标题过滤与保存目录：空串/NULL 保持旧行为（不过滤 / 用 qB 全局路径）。
         if "must_include" not in rss_cols:
             log.info("迁移：rss_sources 增加 must_include 列")
             self._conn.execute(
@@ -583,44 +410,23 @@ class Database:
             log.info("迁移：rss_sources 增加 save_subject_id 列")
             self._conn.execute(
                 "ALTER TABLE rss_sources ADD COLUMN save_subject_id INTEGER")
-        # v13：downloader_saved（下载器"启用"闸门）。
-        #
-        # **老订阅怎么处理**（重要）：默认值给 0 = "没配过 → 不下发"，
-        # 但那样会让**已经在正常下载的用户升级后突然停掉**。
-        # 所以回填成 1（视为已启用）—— 他们本来就跑得好好的，
-        # 不该因为新增的一个开关被中断；**新订阅**才走"必须先保存"的流程。
+        # 老订阅回填为 1（已启用），避免升级后已正常下载的订阅突然停掉。
         if "downloader_saved" not in rss_cols:
             log.info("迁移：rss_sources 增加 downloader_saved 列（老订阅视为已启用）")
             self._conn.execute(
                 "ALTER TABLE rss_sources ADD COLUMN downloader_saved INTEGER DEFAULT 0")
             self._conn.execute("UPDATE rss_sources SET downloader_saved=1")
-        # v11：download_history 新增 last_error（失败原因落库）。
-        #
-        # 见建表处的说明：原因原先只存在内存的 PollSummary.errors 里，
-        # 界面只能显示「失败 N」计数，用户无从知道为什么失败。
+        # 失败原因落库，供界面逐条显示（原先只在内存里，界面只有计数）。
         if "last_error" not in dl_cols:
             log.info("迁移：download_history 增加 last_error 列")
             self._conn.execute(
                 "ALTER TABLE download_history ADD COLUMN last_error TEXT")
-        # v10：rss_sources 新增 local_subject_id（订阅绑定本地条目）。
-        #
-        # **为什么要加这一列**：早期订阅只存
-        # `bangumi_id`，而未匹配 Bangumi 的条目根本没有这个值 ——
-        # 于是"全部下载 + 从订阅源新建条目"（建出来的多是本地条目）
-        # 这条链路上，新建成功了却**绑不上**（`linkSubject` 里有一道
-        # `if not subj.bangumi_id: 拒绝`）。
-        #
-        # 可见性说明：`ALTER TABLE ADD COLUMN` 只能加在表尾，所以列顺序
-        # 与 `SCHEMA_SQL` 里新建表的顺序**不完全一致**（新建库是
-        # local_subject_id 在前、老库迁移后它在最后）。这不影响任何逻辑：
-        # 读取一律用列名，不依赖位置。
+        # 订阅绑定改为本地主键（未匹配 Bangumi 的条目也能绑）；老库按
+        # bangumi_id 反查回填。ALTER ADD COLUMN 落在表尾，读取不依赖列序。
         if "local_subject_id" not in rss_cols:
             log.info("迁移：rss_sources 增加 local_subject_id 列")
             self._conn.execute(
                 "ALTER TABLE rss_sources ADD COLUMN local_subject_id INTEGER")
-            # 老数据回填：原来绑了 bangumi_id 的订阅，按 bangumi_id 反查
-            # 出本地 subject.id 补上 —— 否则升级后这些订阅会突然"没有绑定"
-            # （界面上的「→ XX动漫」标签会消失）。
             self._conn.execute(
                 """
                 UPDATE rss_sources SET local_subject_id = (
@@ -631,51 +437,20 @@ class Database:
                 WHERE bangumi_id IS NOT NULL
                 """
             )
-        # v9：subjects 新增 collect_type（Bangumi 收藏状态快照）。
-        #
-        # 用途：详情页海报下方的「想看 / 看过 / 在看 / 搁置 / 抛弃」选择器
-        # 需要一个"当前是哪个状态"的本地来源。
-        #
-        # 为什么要单独一列、而不是需要时去 `inprogress_cache` 现查：
-        # 那张表**只覆盖已收藏的条目**，未收藏的条目压根没有行（而"未收藏"
-        # 正是最常见的起点 —— 用户第一次点某个状态时才创建收藏），
-        # 而且它会被整表刷新。有这一列才能把"用户在本页点过什么"存住。
-        # 反过来，缓存表**有**行时确实可以拿来提前知道状态（少一次网络
-        # 往返），见 `cached_collect_type` —— 那里不能反推的只是"没有行"
-        # 这一种情况。
-        #
-        # 旧库该列为 NULL —— 与 0 同义（"未知"）。界面此时**一个都不选中**，
-        # 并在进入详情页时补齐：先看缓存表，再退到网络回查真实状态
-        # （见 bridges/library 的 _CollectTypeWorker）。
+        # 收藏状态快照（0/NULL=未知），详情页状态选择器的本地来源；
+        # 缓存表只含已收藏条目且会被整表刷新，故需独立一列。
         if "collect_type" not in cols:
             log.info("迁移：subjects 增加 collect_type 列")
             self._conn.execute(
                 "ALTER TABLE subjects ADD COLUMN collect_type INTEGER")
-        # v10：**没有列变更，纯粹是数据回填** —— 把收藏同步缓存里已经知道的
-        # 状态写进 subjects.collect_type。
-        #
-        # 为什么需要：那一列早先只在用户点过选择器、或进过某条目详情页时
-        # 才有值，而海报墙的「收藏状态」筛选（尤其"未标记"）是按这一列筛的
-        # —— 于是**明明在 Bangumi 上收藏过的番，在"未标记"里一大堆**。
-        # 缓存表里本来就有全量收藏状态，回填一次即可。
-        #
-        # 之后由 replace_inprogress_cache 在每次同步时自动保持对齐，
-        # 所以这一条只在旧库上跑一次。
+        # 旧库回填一次 collect_type（海报墙状态筛选依赖它）；之后由同步维护。
         if old_version < 10:
-            # 迁移场景下 `local_at` 这一列还不存在（全 NULL）→ 防线的
-            # "本地显式设过"那条不成立 → 一律照旧全部回填，与改动前一致。
+            # 迁移时 local_at 尚未出现（全 NULL），一律按旧缓存回填。
             cur = self._conn.execute(_COLLECT_TYPE_BACKFILL_SQL)
             if cur.rowcount:
                 log.info("迁移：按收藏缓存回填了 %s 个条目的收藏状态",
                          cur.rowcount)
-        # v8：episodes 新增 ep_label（非正片的显示标签）。
-        #
-        # 用途：SP / OVA / NCOP / 特典 这类"附加内容"的序号是**字符串**语义
-        # （`SP01`、`OVA01`、`NCOP3`），而 `ep_index` 是 REAL 装不下前缀。
-        # 早期把它们顺延成 13.5 / 14 这种假集号，既与正片混淆、
-        # 也显示成"第 13.5 集"。现在用 ep_index 只负责排序，
-        # ep_label 负责显示（见 scanner._fill_episodes 与 DetailPage.fmtIndex）。
-        # 旧库该列为 NULL —— 老数据没有标签，QML 侧回落到数值显示，无降级问题。
+        # 非正片显示标签（ep_index 只排序，ep_label 负责显示）；旧库 NULL 时回落数值。
         ep_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(episodes)")
         }
@@ -683,16 +458,7 @@ class Database:
             log.info("迁移：episodes 增加 ep_label 列")
             self._conn.execute("ALTER TABLE episodes ADD COLUMN ep_label TEXT")
 
-        # v14：download_history 新增 scanned_at（"下载完自动扫描"的已处理标记）。
-        #
-        # **为什么必须落库、不能只放内存**（"每次打开都在进行
-        # 下载后扫描，太频繁了"）：原先那个去重集合是 `RssBridge` 的一个
-        # 内存 set，**程序一重启就清空**；而 qBittorrent 里那个已经下完的
-        # 任务还在列表里（用户不一定会马上清理），于是每次启动都会重新判定
-        # 一次"它下完了" → 又扫一遍。
-        #
-        # 旧库该列为 NULL —— 与"还没扫过"同义，首次升级时会补扫一遍
-        # （一次性，之后不再重复），这是可接受的。
+        # 下载完成自动扫描的持久标记（内存 set 重启即失，会每次启动重扫）；NULL=未扫。
         dl_cols = {
             r["name"] for r in self._conn.execute(
                 "PRAGMA table_info(download_history)")
@@ -702,19 +468,8 @@ class Database:
             self._conn.execute(
                 "ALTER TABLE download_history ADD COLUMN scanned_at TEXT")
 
-        # v15：inprogress_cache 新增 local_at（"本地显式设置状态"的时刻）。
-        #
-        # **为什么需要**（"日志写了已同步「看过」到 Bangumi，
-        # 详情页仍显示「在看」"）：
-        #   ① 播放器自动完结把 subjects.collect_type 写成 2（看过）；
-        #   ② 下一次收藏同步执行 `_COLLECT_TYPE_BACKFILL_SQL`，拿
-        #      **37 小时前**的缓存（collect_type=3）把它盖回「在看」。
-        # 旧版的回填没有任何"谁更新"的判据，因为 `updated_at` 每次同步
-        # 都被刷成本次时刻、比不出新旧。加一个**只由本地写入**的
-        # `local_at` 才能判：它晚于本次同步 → 本地更新，不许覆盖。
-        #
-        # 旧库该列为 NULL —— 回填时 `COALESCE(...,'') < ?` 成立，
-        # 行为与改动前一致（缓存可以覆盖），不会因为升级而改变既有结果。
+        # 本地显式设置状态的时刻（仅本地写入），供回填 SQL 判断谁更新；
+        # 否则同步会拿旧缓存盖掉刚写入的「看过」。
         cache_cols = {
             r["name"] for r in self._conn.execute(
                 "PRAGMA table_info(inprogress_cache)")
@@ -724,15 +479,7 @@ class Database:
             self._conn.execute(
                 "ALTER TABLE inprogress_cache ADD COLUMN local_at TEXT")
 
-        # v16：subjects 新增 score / air_date（海报墙「按评分 / 按日期」排序）。
-        #
-        # **为什么存在库里而不是每次现算**：评分与首播日期都来自 Bangumi，
-        # 排序是纯本地高频操作（每次打开海报墙都要用），不可能为它发网络
-        # 请求。好在扫描时用的搜索响应里**本来就带** `rating.score` 与
-        # `date`（与 infobox 一样是白给的），顺手存下来即可。
-        #
-        # 旧库两列为 NULL → 排序时按"缺值排最后"处理（见 library 的排序），
-        # 用户重扫一次就补齐。
+        # 海报墙排序用，取自扫描时的搜索响应；旧库为 NULL，重扫补齐。
         subj_cols = {
             r["name"] for r in self._conn.execute(
                 "PRAGMA table_info(subjects)")
@@ -744,14 +491,7 @@ class Database:
             log.info("迁移：subjects 增加 air_date 列")
             self._conn.execute("ALTER TABLE subjects ADD COLUMN air_date TEXT")
 
-        # v17：subjects 新增 rank（Bangumi 站内排名）。
-        #
-        # **为什么在 score 之外还要 rank**：
-        # 评分只有一位小数，同分条目极多 —— 按分数排时同分组内谁先谁后
-        # 完全取决于列表原顺序，看起来就是"乱"。`rank` 是站内唯一名次
-        # （1、2、3… 无并列），用它排出来与 Bangumi 排行榜一致。
-        #
-        # **改动后需要重扫才能补齐**（旧库此列为 NULL）。
+        # 站内唯一名次，按评分排序的主依据（score 同分多）；旧库 NULL，重扫补齐。
         if "rank" not in subj_cols:
             log.info("迁移：subjects 增加 rank 列")
             self._conn.execute("ALTER TABLE subjects ADD COLUMN rank INTEGER")
@@ -759,11 +499,13 @@ class Database:
 
 
     def close(self) -> None:
+        """关闭数据库连接。"""
         with self._lock:
             self._conn.close()
 
     @contextmanager
     def _cursor(self) -> Iterator[sqlite3.Cursor]:
+        """在锁内开启事务并在结束时提交，异常时回滚。"""
         with self._lock:
             cur = self._conn.cursor()
             try:
@@ -777,17 +519,9 @@ class Database:
 
     # ---------- subjects ----------
     def upsert_subject(self, **fields: Any) -> int:
-        """写入/更新一条**已匹配**条目，返回本地主键。
+        """写入/更新已匹配条目并返回本地主键；同目录未匹配行就地升级。
 
-        **同目录已有一条"未匹配占位行"时就地升级，而不是另插一行**
-        ：bangumi_id 为 NULL 的条目有两个来源 —— 扫描没匹配上的
-        `pending` 占位，以及「添加动漫」未填 Token 时建的纯本地条目
-        （`upsert_local_subject`）。它们**后来匹配成功**时（重扫 / 详情页
-        重新扫描），若只按 `bangumi_id` 做 ON CONFLICT，会因"库里那行没有
-        bangumi_id"而**新插一行** —— 海报墙上同一个目录出现两张卡
-        （一张有封面、一张没有），集数也分裂在两个 subject 下。
-        所以这里先找同目录的未匹配行，命中就按主键 UPDATE：它原有的
-        episodes（subject_id 指向它）因此原样保留，随后被正常回填。
+        不按 bangumi_id 另插新行，避免同一目录出现两张卡、集数分裂。
         """
         bangumi_id = fields.get("bangumi_id")
         if not bangumi_id:
@@ -823,17 +557,20 @@ class Database:
             return int(cur.fetchone()["id"])
 
     def list_subjects(self) -> list[Subject]:
+        """列出全部条目。"""
         with self._cursor() as cur:
             cur.execute("SELECT * FROM subjects ORDER BY name_cn, name")
             return [Subject(**dict(r)) for r in cur.fetchall()]
 
     def get_subject(self, subject_id: int) -> Optional[Subject]:
+        """按本地主键取条目，不存在返回 None。"""
         with self._cursor() as cur:
             cur.execute("SELECT * FROM subjects WHERE id=?", (subject_id,))
             row = cur.fetchone()
             return Subject(**dict(row)) if row else None
 
     def set_cover_path(self, subject_id: int, cover_path: str) -> None:
+        """更新封面本地路径。"""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE subjects SET cover_path=?, updated_at=? WHERE id=?",
@@ -841,17 +578,9 @@ class Database:
             )
 
     def update_rss_subject_folder(self, subject_id: int, folder_path: str) -> None:
-        """把 RSS 下载时算出的目录**补记到条目上**（`folder_path`）。
+        """把 RSS 下载时算出的目录补记到条目的 folder_path。
 
-        **为什么需要**（详情页「重新扫描」报"该条目没有记录目录路径"）：
-        "从订阅源新建"的条目 `folder_path` 是空的（它不指向任何已存在的
-        目录），而 `ScannerBridge.startSubject` 的入口判据正是这个字段 ——
-        不补记的话，用户下载完想扫一遍看看集数，会被直接拒绝，
-        形成"永远没有集数、`total_eps` 恒为 0"的死循环。
-
-        **只更新 folder_path**，不碰其它字段：调用方是下载链路，它只
-        知道"这次把文件放哪了"，无权改名字/匹配状态/集数等。
-        `updated_at` 一并刷新（与其它 setter 一致）。
+        「从订阅源新建」的条目没有目录，不补记则重新扫描会被拒绝；只更新目录与时间。
         """
         with self._cursor() as cur:
             cur.execute(
@@ -860,11 +589,7 @@ class Database:
             )
 
     def set_subject_ep_align(self, subject_id: int, by_order: bool) -> None:
-        """标记该条目的集数是按号还是按顺序与官方对应的（详情页警示用）。
-
-        每次扫描 `_fill_episodes` 都会重写：这次按顺序配对、下次重扫按号
-        对上了，标记会自动清除，不会永久残留。
-        """
+        """标记集数是按号还是按顺序对应（详情页警示用）；每次扫描重写。"""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE subjects SET ep_align=? WHERE id=?",
@@ -872,16 +597,9 @@ class Database:
             )
 
     def subject_collect_types(self) -> dict[int, int]:
-        """`bangumi_id → 本地收藏状态`（只含有 bangumi_id 且值非 NULL 的条目）。
+        """`bangumi_id → 本地收藏状态`，仅含有 bangumi_id 且非 NULL 的条目。
 
-        **本地快照比收藏缓存更新**（缓存在每次同步时被整表替换，而这一列
-        在用户点击的当下就被改写，同步时也会跟着对齐 —— 见
-        `replace_inprogress_cache`）。「在看」列表用它做一遍过滤：用户在本
-        程序里把某部从「在看」改成「想看」后，那一部应当**立刻**从列表里
-        消失，而不是等下一次同步。
-
-        值可能是 0（"查过、确实没收藏"）：调用方要把它当成"不知道"，
-        别当成"不在看" —— 详情页那套"0 = 未知"的口径在这里同样适用。
+        本地快照比缓存新，供「在看」列表即时过滤；0 的含义是「未知」。
         """
         with self._cursor() as cur:
             rows = cur.execute(
@@ -894,17 +612,9 @@ class Database:
                 for r in rows if r["bangumi_id"]}
 
     def subjects_by_collect_type(self, collect_type: int) -> list[Subject]:
-        """本地收藏状态等于该值的条目（`collect_type` 的含义由调用方定）。
+        """本地收藏状态等于该值的条目（按 id 排序）。
 
-        **为什么要按状态查本地条目**（典型用途：补出「在看」页里那些
-        *没连 Bangumi* 的番）：没配 Token、或条目没匹配到 Bangumi 的用户
-        也能在详情页手动标「在看」，这些条目**不在 `inprogress_cache` 里**
-        （那张表是服务端收藏的镜像），只有 `subjects.collect_type` 记着。
-        不查这一份，"我在看、但没连 Bangumi"的番就永远不出现在「在看」页。
-
-        去重由调用方做（按 bangumi_id 与缓存来的行比对）：这里只按状态过滤，
-        不掺"缓存里有没有"的判断 —— 缓存里那一行可能是**旧状态**
-        （如「看过」），此时本地这一条恰恰是该显示的。
+        用于补齐未连 Bangumi 的番；去重由调用方按 bangumi_id 完成。
         """
         with self._cursor() as cur:
             rows = cur.execute(
@@ -914,19 +624,9 @@ class Database:
         return [Subject(**dict(r)) for r in rows]
 
     def collect_types_by_subject_id(self) -> dict[int, int]:
-        """`本地主键 → 收藏状态`（全部条目，0 含"未知"）。
+        """`本地主键 → 收藏状态`（全部条目，0=未知）。
 
-        海报墙的筛选要用它：那张墙的条目列表是**长生命周期的缓存**（重取会
-        重建全部卡片），收藏状态变了它不一定跟着更新 —— 用这份只有两列的
-        小映射做筛选，既实时又不用重建卡片。
-
-        **数据源是 `subjects.collect_type`，这是对的**：整批收藏同步
-        （`replace_inprogress_cache`）末尾会用 `_COLLECT_TYPE_BACKFILL_SQL`
-        把它对齐到服务端，单条改动（手动点 / 回查命中缓存）也会写这一列。
-        所以这里不需要再 JOIN `inprogress_cache`。
-
-        真正容易漏的不是查询，而是**通知**：数据变了却没人告诉 QML。
-        见 `LibraryBridge.reloadAfterCollectSync` 里补发 `collectTypeChanged`。
+        数据源是本地快照；供海报墙按状态筛选，变化时由调用方通知 QML。
         """
         with self._cursor() as cur:
             rows = cur.execute(
@@ -935,20 +635,9 @@ class Database:
         return {int(r["id"]): int(r["collect_type"] or 0) for r in rows}
 
     def cached_collect_type(self, bangumi_id: int) -> int:
-        """从**收藏同步缓存**里取该条目的状态；0 表示"表里没有这一条"。
+        """从收藏缓存取该条目状态；0 表示「不知道」（表里没有这一行）。
 
-        与 `subjects.collect_type` 的分工：那一列是自己写的快照（可能为空），
-        这张表是最近一次全量同步拿到的**服务端收藏**（含 1~5 全部状态，
-        见 `InProgressBridge`）。详情页状态选择器优先用它 —— 查得到就能
-        **同步**给出选中态，不必等一个网络往返。
-
-        **0 的含义是"不知道"，不是"未收藏"**：表里只存用户**已收藏**的条目，
-        没有行可能是"未收藏"，也可能是"还没同步过"。所以调用方拿到 0 必须
-        回退到网络回查（见 bridges/library 的 requestCollectType）。
-        这也是本表唯一能反推出的结论 —— 不能拿"没有行"当"未收藏"用
-        （见 set_subject_collect_type 的注释）。
-
-        `bangumi_id` 是主键，单行查询走索引。
+        0 可能是未收藏也可能从未同步，调用方须回退网络回查。
         """
         with self._cursor() as cur:
             row = cur.execute(
@@ -958,56 +647,23 @@ class Database:
         if row is None:
             return 0
         ctype = int(row["collect_type"] or 0)
-        # 只认 1~5（不想为这一个判断把 bangumi_api 的枚举表引进存储层）。
-        # 老库迁移留下的 NULL 在这里落成 0 = "不知道" → 调用方回查网络，
-        # 结论同样正确；注意别顺手按 load_inprogress_cache 的
-        # `COALESCE(collect_type, 2)` 当成「看过」—— 那是列表排序的口径，
-        # 拿来当收藏状态会默默写错一条快照。
+        # 只认 1~5；NULL 等非法值按「不知道」返回 0，不能套用列表的「看过」兜底。
         return ctype if 1 <= ctype <= 5 else 0
 
     def set_subject_collect_type(self, subject_id: int, collect_type: int,
                                  local_change: bool = True) -> None:
-        """写入该条目的 Bangumi 收藏状态（详情页状态选择器）。
+        """写入该条目的收藏状态快照，并同步收藏缓存里对应行。
 
-        **本地只做"快照"，权威在 Bangumi**：这个值有三个来源 ——
-          ① 用户在详情页点某个状态 → 先写远端，成功后才回写这里；
-          ② 进入详情页时本地没有值（0）→ 回查远端补齐（见
-             bridges/library 的 _CollectTypeWorker）；
-          ③ 只是"想快点显示"时，从 `inprogress_cache`（上次全量同步的
-             服务端收藏）同步搬过来，见 `cached_collect_type`。
-        不更新 `updated_at`：那一列语义是"条目元数据最后变更时间"
-        （名称/封面/集数），收藏状态是另一维度，混在一起会让
-        "最近更新"这类排序失去意义。
-
-        这里把缓存行也同步成新值：缓存是"服务端镜像"，
-        而服务端此刻已经是我们刚推上去的状态（调用方保证远端先成功），
-        改它只是让镜像跟上，不会伪造远端状态。
-
-        **`local_change` 区分"这个值是谁的意思"**，只有它为真时才盖
-        `local_at`（那个时刻是回填防线的判据，见 _COLLECT_TYPE_BACKFILL_SQL）：
-            真 —— 用户显式设的：详情页点状态（模式 ①）、仅本地标记、
-                  播放器自动完结。这几处的共同点是**本地先有了这个意图**。
-            假 —— **② ③ 两条"把别处查到的值写回本地"的路**：值来自远端
-                  或缓存，本地只是抄一遍，不是"用户改过"。抄一次就盖个
-                  `local_at=现在`，会让防线误以为"本地比服务端新"，
-                  于是服务端后来真正的变更反而被这条防线挡住 —— 那不是
-                  防线该拦的东西。默认值取真（多数调用点是用户动作），
-                  抄写路径显式传假。
+        Args:
+            local_change: True=本地显式设置（更新 local_at）；抄写远端或缓存值时传 False。
         """
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE subjects SET collect_type=? WHERE id=?",
                 (int(collect_type or 0), subject_id),
             )
-            # 同步收藏缓存（如果这张表里有该条目）。
-            #
-            # 用**本地 id 反查 bangumi_id**：本方法的入参是本地主键，
-            # 而缓存表的主键是 bangumi_id。
-            #
-            # `local_at` 记"本地显式设置"的时刻，供回填 SQL 判断新旧
-            # （见 _COLLECT_TYPE_BACKFILL_SQL）。**它只在这里被写** ——
-            # 整表同步刻意不碰它（`replace_inprogress_cache` 会先把这一列
-            # 整批留下来、重插时原样放回）。
+            # 缓存表主键是 bangumi_id，经 subjects 反查；local_at 只在这里写，
+            # 整表同步会原样保留（见 _COLLECT_TYPE_BACKFILL_SQL）。
             if local_change:
                 cur.execute(
                     """UPDATE inprogress_cache
@@ -1019,8 +675,7 @@ class Database:
                     (int(collect_type or 0), _now(), int(subject_id)),
                 )
             else:
-                # 抄写路径：值本身照样让镜像跟上，但**不许盖 `local_at`**
-                # （那会让防线把一次抄写当成"用户改过"，见 docstring）。
+                # 抄写路径不盖 local_at，否则防线会误判为用户修改。
                 cur.execute(
                     """UPDATE inprogress_cache
                           SET collect_type=?
@@ -1033,13 +688,8 @@ class Database:
 
     # ---------- 条目别名 ----------
     #
-    # 存储形态：**换行分隔的纯文本**，而不是 JSON。
-    #
-    # 理由：别名里可能含 `,` `"` `[` 等字符（有
-    # "Anohana: The Flower We Saw That Day" 这类带冒号的，也有含逗号的
-    # 罗马音副标题）。JSON 需要转义、读取方还要 try/except 兜住脏数据；
-    # 而别名**本身不可能含换行符**（Bangumi 的 infobox 值是单行文本），
-    # 所以 `\n` 是天然安全的定界符 —— 存储和解析都是零风险的一行代码。
+    # 别名存为换行分隔的纯文本（JSON 需转义且要兜脏数据）；
+    # 别名本身不含换行，\n 是安全定界符。
     @staticmethod
     def aliases_to_text(aliases: list[str]) -> str:
         """别名列表 → 存储文本（换行分隔，去掉空项与重复）。"""
@@ -1080,10 +730,7 @@ class Database:
     # ---------- 条目标签 ----------
     @staticmethod
     def tags_from_subject(subj: dict) -> list[tuple[str, int]]:
-        """从 Bangumi subject 响应提取**前 10 个** tag，供入库。
-
-        接口的 `tags` 已按 `count`（打此 tag 的人数）降序排列，直接截取即可，无需再排。
-        """
+        """从 Bangumi subject 响应提取前 10 个 tag（接口已按人数降序）。"""
         out: list[tuple[str, int]] = []
         for i, t in enumerate(subj.get("tags") or []):
             name = (t.get("name") or "").strip()
@@ -1094,12 +741,7 @@ class Database:
         return out
 
     def replace_subject_tags(self, subject_id: int, tags: list[tuple[str, int]]) -> None:
-        """扫描 / 手动匹配时写入接口的前 10 个 tag（source='api'）。
-
-        **重扫不复活用户删除**：同名 tag 已存在时保留其 `deleted` 标记 ——
-        用户删掉的 tag 在重扫后又冒出来，会被感知为"程序坏了"。
-        user tag（source='user'）完全不动。
-        """
+        """写入接口前 10 个 tag（source='api'）；保留同名 api tag 的 deleted 标记。"""
         with self._cursor() as cur:
             old = {
                 r["name"]: r["deleted"]
@@ -1138,15 +780,7 @@ class Database:
         ]
 
     def all_subject_tags(self) -> dict[int, list[str]]:
-        """全库条目的 tag：`{subject_id: [名字, ...]}`，一次查完。
-
-        给海报墙的 tag 筛选做数据源。**必须一次查全量**再按条目分组 ——
-        海报墙有几条就要几份列表，逐条调 `list_subject_tags` 会变成 N 次
-        查询（本机 87 条时已能感到卡顿，库大了更明显）。
-
-        顺序与 `list_subject_tags` 一致（接口 tag 按原顺序在前、用户 tag 在后），
-        只取未删除的 —— 用户在详情页删掉的 tag 不应再出现在筛选里。
-        """
+        """全库未删除的 tag：`{subject_id: [名字, ...]}`，一次查完。"""
         with self._cursor() as cur:
             rows = cur.execute(
                 "SELECT subject_id, name FROM subject_tags"
@@ -1159,6 +793,7 @@ class Database:
         return out
 
     def has_subject_tags(self, subject_id: int) -> bool:
+        """该条目是否已有任意 tag。"""
         with self._cursor() as cur:
             row = cur.execute(
                 "SELECT 1 FROM subject_tags WHERE subject_id=? LIMIT 1",
@@ -1172,11 +807,11 @@ class Database:
         api_states: list[dict],
         user_names: list[str],
     ) -> None:
-        """保存详情页的 tag 编辑结果（确定按钮）。
+        """保存详情页 tag 编辑：更新 api tag 删除标记、整体替换 user tag。
 
-        - `api_states`：`[{"name": str, "deleted": bool}]`，只**更新**接口
-          tag 的删除标记（不动 pos / source —— "恢复原状"的语义）；
-        - `user_names`：用户 tag 的最终名单，整体替换（删掉的不留痕）。
+        Args:
+            api_states: [{"name": str, "deleted": bool}]，只改删除标记。
+            user_names: 用户 tag 最终名单。
         """
         with self._cursor() as cur:
             for st in api_states:
@@ -1200,6 +835,7 @@ class Database:
 
     # ---------- episodes ----------
     def upsert_episode(self, **fields: Any) -> int:
+        """写入/更新单集并返回主键（file_path 唯一）。"""
         file_path = fields.get("file_path")
         if not file_path:
             raise ValueError("file_path 必填")
@@ -1216,6 +852,7 @@ class Database:
             return int(cur.fetchone()["id"])
 
     def list_episodes(self, subject_id: int) -> list[Episode]:
+        """列出该条目的集数，按序号排序。"""
         with self._cursor() as cur:
             cur.execute(
                 "SELECT * FROM episodes WHERE subject_id=? ORDER BY ep_index, file_path",
@@ -1224,19 +861,21 @@ class Database:
             return [Episode(**dict(r)) for r in cur.fetchall()]
 
     def get_episode(self, episode_id: int) -> Optional[Episode]:
-        """按主键取单集（进度监控需要"现查最新 watched 状态"，见 monitor._tick）。"""
+        """按主键取单集（供进度监控现查最新状态）。"""
         with self._cursor() as cur:
             cur.execute("SELECT * FROM episodes WHERE id=?", (episode_id,))
             row = cur.fetchone()
             return Episode(**dict(row)) if row else None
 
     def find_episode_by_path(self, file_path: str) -> Optional[Episode]:
+        """按文件路径取单集。"""
         with self._cursor() as cur:
             cur.execute("SELECT * FROM episodes WHERE file_path=?", (file_path,))
             row = cur.fetchone()
             return Episode(**dict(row)) if row else None
 
     def update_progress(self, episode_id: int, progress: float) -> None:
+        """更新播放进度并记一条 watch_log。"""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE episodes SET watch_progress=? WHERE id=?",
@@ -1267,6 +906,7 @@ class Database:
                 )
 
     def mark_watched(self, episode_id: int) -> None:
+        """标记该集已看完（进度置 1）。"""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE episodes SET watched=1, watched_at=?, watch_progress=1.0 WHERE id=?",
@@ -1296,23 +936,14 @@ class Database:
             return [TimelineEntry(**dict(r)) for r in cur.fetchall()]
 
     def clear_subject_episodes(self, subject_id: int) -> None:
+        """删除该条目的全部集数记录。"""
         with self._cursor() as cur:
             cur.execute("DELETE FROM episodes WHERE subject_id=?", (subject_id,))
 
     def prune_episodes(self, subject_id: int, keep_ids: set[int]) -> int:
-        """删除该条目下**不在 `keep_ids` 里**的集数记录，返回删除条数。
+        """删除该条目下不在 keep_ids 里的集数行，返回删除条数。
 
-        用途：重扫后清理陈旧行（见 scanner._fill_episodes 末尾的说明）。
-        `upsert_episode` 以 file_path 为唯一键、只增不改，因此：
-          - 用户删掉的集，重扫不会消失；
-          - 集数规则变化（开关切换）时旧编号的行会变成孤儿。
-        两者都会让详情页出现"已经不存在/重复的集"。
-
-        注意保留 `watched` 数据：这里删的是"本次扫描未产生"的行 ——
-        它们对应的文件已经不在磁盘上了，观看记录没有保留意义。
-
-        `keep_ids` 为空时**直接返回 0**（不做任何删除）：那意味着本次扫描
-        没产出任何集数（如目录暂时不可访问），删光会造成数据丢失。
+        keep_ids 为空时直接返回 0，避免误删全部数据。
         """
         if not keep_ids:
             return 0
@@ -1325,20 +956,7 @@ class Database:
             return int(cur.rowcount)
 
     def list_subjects_missing_ep_meta(self) -> list[int]:
-        """有 Bangumi 条目、但正片集仍缺 `bangumi_ep_id` 的 subject_id。
-
-        给「集标题补全」用（见 `core/ep_refill.py`）。判据就是
-        `_fill_episodes` 当时放弃回填的那一类行：
-
-          - `bangumi_id` 非空 —— 没匹配的条目无从补；
-          - `ep_label` 为空 —— SP/OVA/NCOP 的标题本来就该用文件名；
-          - `bangumi_ep_id IS NULL` —— 当时没拿到官方数据；
-          - `ep_index` 是**正整数** —— 顺延兜底（plain/extra）的编号是
-            `max + 0.5`，它们不对应官方集数，不该把条目拖进候选。
-            `CAST(...)=ep_index` 用来筛掉这些 .5 值。
-
-        一个条目只要有一行缺失就返回一次（`DISTINCT`）。
-        """
+        """有 Bangumi 条目但正片集缺 bangumi_ep_id 的 subject_id 列表。"""
         with self._cursor() as cur:
             rows = cur.execute(
                 """
@@ -1357,7 +975,7 @@ class Database:
             return [int(r["id"]) for r in rows]
 
     def find_subject_by_bangumi_id(self, bangumi_id: int) -> Optional[int]:
-        """按 Bangumi ID 查本地 subject 主键（F18 本地关联）。"""
+        """按 Bangumi ID 查本地 subject 主键。"""
         with self._cursor() as cur:
             cur.execute("SELECT id FROM subjects WHERE bangumi_id=?", (bangumi_id,))
             row = cur.fetchone()
@@ -1365,6 +983,7 @@ class Database:
 
     # ---------- 匹配状态与手动匹配 ----------
     def find_subject_by_folder(self, folder_path: str) -> Optional[Subject]:
+        """按目录路径取条目。"""
         with self._cursor() as cur:
             cur.execute(
                 "SELECT * FROM subjects WHERE folder_path=? ORDER BY id LIMIT 1",
@@ -1374,28 +993,14 @@ class Database:
             return Subject(**dict(row)) if row else None
 
     def count_subjects_by_folder(self, folder_path: str) -> int:
-        """该目录被几个条目指着。
-
-        给"按目录认条目"判**唯一命中**用（见 `find_subject_by_folder`）：
-        `subjects.folder_path` 上没有唯一约束，理论上可以有两个条目指着
-        同一个目录；那种情况下宁可不认 —— 认错会把集写进别人的条目。
-        """
+        """该目录被几个条目引用，供「按目录认条目」判唯一命中。"""
         with self._cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM subjects WHERE folder_path=?",
                         (folder_path,))
             return int(cur.fetchone()["n"])
 
     def list_episodes_by_index(self, ep_index: float) -> list[tuple[int, str]]:
-        """返回**集号相同**的本地集：`[(subject_id, file_path), …]`。
-
-        给"下载记录反查该归哪个条目"用（见 `RssBridge._match_subject_by_folder`）：
-        某条记录说它下的是第 12 集，而本地某个条目下**已经有**第 12 集的
-        文件 —— 那就是硬证据，说明这条记录属于那个条目。
-
-        **只按集号粗筛，标题相似度交给调用方**：那套字符重合度算法在
-        `app/bridges/rss.py`（`_title_similar`），本层不重复实现一份，
-        免得两边口径漂移。这里把 `file_path` 原样给出，调用方自己取基名。
-        """
+        """返回集号相同的本地集：`[(subject_id, file_path), ...]`，供下载记录反查归属。"""
         with self._cursor() as cur:
             cur.execute(
                 "SELECT subject_id, file_path FROM episodes"
@@ -1406,17 +1011,9 @@ class Database:
                     for r in cur.fetchall()]
 
     def find_manual_subject_by_folder(self, folder_path: str) -> Optional[Subject]:
-        """查该目录下**用户手动指定过 Bangumi 条目**的记录（重扫时保护，不覆盖）。
+        """查该目录下手动指定过 Bangumi 条目的记录（重扫时保护）。
 
-        **必须排除 bangumi_id 为空的行**：`match_state='manual'`
-        有两种来源 ——
-            ① 用户在「重新匹配」里手选了一部（`set_manual_match`，有 bangumi_id）
-            ② 「添加动漫」在没填 Token / 主动不选匹配时建的**纯本地条目**
-               （`upsert_local_subject`，bangumi_id 为 NULL）
-        ②并没有"用户指定的匹配结果"可保护：若把它一并当成手动匹配跳过，
-        用户之后填好 Token 点「重新扫描」只会得到"跳过：该目录已有手动匹配"，
-        非得删掉重加才能拿到数据。判据用 bangumi_id 才准确 ——
-        有它是"用户的匹配决定"，没有它只是个还没匹配上的本地条目。
+        排除 bangumi_id 为空的行，否则纯本地条目会挡住后续重新扫描。
         """
         with self._cursor() as cur:
             cur.execute(
@@ -1433,11 +1030,7 @@ class Database:
         display_name: str,
         series_name: str = "",
     ) -> int:
-        """写入/复用「待手动确认」条目（无 bangumi_id）。
-
-        pending 条目没有 bangumi_id，无法用 ON CONFLICT(bangumi_id)，
-        因此按 folder_path 手工判重。
-        """
+        """写入/复用待手动确认条目（无 bangumi_id），按 folder_path 判重。"""
         existing = self.find_subject_by_folder(folder_path)
         if existing is not None:
             # 已是 manual 的不动；auto/pending 更新展示名与状态
@@ -1470,26 +1063,13 @@ class Database:
         series_name: str = "",
         total_eps: int = 0,
     ) -> int:
-        """写入/复用「本地条目」——**没有 bangumi_id** 的漫画。
+        """写入/复用纯本地条目（无 bangumi_id、match_state='manual'）。
 
-        用途：「添加动漫」在**未填 Token** 时的路径。
-        此时不联网，把目录里的视频直接作为本地条目入库。
-
-        与 `upsert_pending_subject` 的区别只在 `match_state`：
-            pending —— "匹配过、结果需人工确认"（详情页会弹「⚠ 匹配待确认」）
-            manual  —— "由用户指定/认可的状态"（详情页显示「已手动指定」）
-        用户是**主动选择不匹配**的，并没有失败的匹配要他处理，套用 pending
-        会凭空多出一条待办提示，所以这里用 manual。
-
-        **为什么不能用 `upsert_subject(bangumi_id=0)`**：subjects 表的
-        `bangumi_id` 有 UNIQUE 约束，而 0 只能存在一行 —— 第二条未匹配番会
-        把第一条**覆盖**掉。未匹配必须写 NULL（SQLite 的 UNIQUE 允许多个
-        NULL 共存），并按 `folder_path` 手工判重（同 pending 的做法）。
+        未匹配必须写 NULL 并按 folder_path 判重：bangumi_id 有 UNIQUE 约束。
         """
         existing = self.find_subject_by_folder(folder_path)
         if existing is not None:
-            # 已有 manual 的不动（用户手动指定过就不该被本地添加覆盖）；
-            # auto/pending 升级为 manual —— 用户这次明确要求"只加本地"。
+            # 已有手动指定条目不覆盖；auto/pending 升级为 manual。
             if existing.match_state != "manual" or not existing.bangumi_id:
                 with self._cursor() as cur:
                     cur.execute(
@@ -1529,17 +1109,7 @@ class Database:
         air_date: str = "",
         rank: Optional[int] = None,
     ) -> None:
-        """用户手动指定 Bangumi 条目（match_state='manual'，重扫不覆盖）。
-
-        `aliases` / `studio` 传 `Database.aliases_from_subject(subj)` /
-        `BangumiClient.studio_for(subj, bangumi_id)` 的结果；
-        不传（旧调用方）时**保留原值不覆盖** —— 手动匹配的候选同样来自
-        搜索接口，通常能拿到别名与公司。
-
-        `score` / `air_date`（v16）同样"不传就保留"：
-        `COALESCE(?, 列)` 对 NULL 不生效，所以 score 单独用
-        `CASE WHEN ? IS NULL THEN score ELSE ? END`。
-        """
+        """手动指定 Bangumi 条目（match_state='manual'）；空值参数保留原值。"""
         with self._cursor() as cur:
             cur.execute(
                 """
@@ -1560,30 +1130,9 @@ class Database:
             )
 
     def delete_subject(self, subject_id: int) -> None:
-        """删除条目及其**全部关联数据**。
+        """删除条目并显式清理关联数据。
 
-        **不要只删 subjects 主表**：`episodes` 建表时写了
-        `ON DELETE CASCADE`，但 SQLite **默认不开外键约束**（需要
-        `PRAGMA foreign_keys=ON`，本项目未开），级联不会生效 —— 只删主表
-        会留下孤儿集数行；`subject_tags` 更是完全没有级联。
-
-        所以这里**显式逐表清理**：
-            episodes      —— 集数（详情页左列的数据源）
-            subject_tags  —— 接口/用户标签（海报墙 tag 筛选的数据源）
-            download_history.subject_id —— 见下
-            rss_sources.local_subject_id / save_subject_id —— 见下
-
-        说明：`watched_episodes` 按 **bangumi_id** 存的是 Bangumi 侧记录，
-        不属于本条的从属数据（同一部番重扫回来后仍要用），故**不删**。
-
-        **下载记录与订阅绑定是"置 NULL"而不是删行**：
-        `download_history.subject_id` **没有声明外键**（表里只有
-        `source_id REFERENCES rss_sources(id)`，那条有 CASCADE），所以删掉
-        条目不清理它就会留下指向虚空的记录。而 `download_history` 是**下载历史，不能删行**
-        （清库功能也保留它，见技术文档 §6.7），所以只把指向断开：
-        NULL 正是"没有绑定"的哨兵（`delete`/解除绑定写的就是 `None`）。
-        订阅源那两个字段同理：不清的话订阅卡片还显示「→ 某个已删条目」，
-        「下载器」的"保存到"也指着一个不存在的条目。
+        SQLite 默认不开外键级联，需逐表清理；下载记录与订阅绑定只置 NULL。
         """
         with self._cursor() as cur:
             cur.execute("DELETE FROM episodes WHERE subject_id=?", (subject_id,))
@@ -1614,7 +1163,7 @@ class Database:
         return groups
 
     def count_locally_watched_eps(self, subject_id: int) -> int:
-        """本地已看集数（F19 订阅页「已完成集数」）。"""
+        """本地已看集数（订阅页「已完成集数」）。"""
         with self._cursor() as cur:
             cur.execute(
                 "SELECT COUNT(*) AS n FROM episodes WHERE subject_id=? AND watched=1",
@@ -1623,21 +1172,9 @@ class Database:
             return int(cur.fetchone()["n"])
 
     def max_watched_ep_index(self, subject_id: int) -> int:
-        """本地已看的**最大集号**（「看到第几集」），没看过返回 0。
+        """本地已看的最大正片集号（「看到第几集」），没看过返回 0。
 
-        **与 `count_locally_watched_eps()` 的区别很重要**：
-            count  —— 已看**条数**（看了 1 集 → 1）
-            max    —— 已看的**最大集号**（看了第 9 集 → 9）
-        只有"从第 1 集一集不落看下来"时两者才相等。中间的漏看会让 count 远小于真实进度。
-
-        详情页/在看页的「进度」语义是 Bangumi 的 `ep_status` = **看到第 N 集**，
-        所以必须用这个 `max` 版本；拿 count 去比会把"第 9 集已看"算成
-        `max(8, 1) = 8`，页面看起来完全没反应。
-
-        只统计正片（`ep_label` 为空）：附加内容（SP/OVA）的 `ep_index` 是
-        `main_max + 1000 + n` 这种排序值，拿来当"集号"会得到上千的假进度。
-        取整后返回 int —— `ep_index` 允许小数（12.5 这种），但"看到第几集"
-        是个整数概念，向下取整不会高估进度。
+        只统计正片并向下取整，不能用已看条数代替。
         """
         with self._cursor() as cur:
             cur.execute(
@@ -1655,18 +1192,7 @@ class Database:
                 return 0
 
     def subject_watched_ep_count(self, subject_id: int) -> int:
-        """已看过的**正片集数**（本地与 Bangumi 两路按集号去重后数个数）。
-
-        两路合并的理由与 `max_watched_ep_index` + `watched_episodes`
-        那套一致（只看本地会漏"在别处看的"，只看远端会漏"还没同步的"），
-        但这里**必须去重**：
-        同一集本地标过、又从 Bangumi 拉回来一次，相加会把它算两遍，
-        凑够 `total_eps` 就误判 —— 所以用 `UNION` 而不是 `UNION ALL`。
-
-        只数正片：本地按 `ep_label` 为空（附加内容的 `ep_index` 是
-        `main_max + 1000 + n` 的排序值，算进来会凭空多出几百集），
-        远端按 `ep_index > 0`（SP 行通常没有正片序号）。
-        """
+        """本地与远端去重后的已看正片集数（按集号 UNION，只数正片）。"""
         with self._cursor() as cur:
             cur.execute(
                 """
@@ -1686,21 +1212,9 @@ class Database:
             return int(cur.fetchone()["n"])
 
     def max_ep_index_from_watched(self, subject_id: int) -> int:
-        """已看过的**最大集号**（与本地 `episodes.ep_index` 同口径），
-        没有**任何**观看记录时返回 0。
+        """已看过的最大正片集号（本地 + 远端），无任何记录返回 0。
 
-        **返回 0 是可信的**：本方法**只查观看记录**（本地 `watched=1` 的集
-        + 远端 `watched_episodes`），返回 0 就明确表示"确实一条记录都没有"
-        —— 调用方据此才能判断"该不该换个口径"（如退回 Bangumi 收藏接口的
-        `ep_status`）。带 `ep_status` 兜底的口径做不到这一点：它返回 0 时
-        "一条都没看过"与"没有逐集数据"分不开。
-
-        用途：`LibraryBridge._next_episode` 判断"下一集从哪算"。
-        它必须先知道有没有逐集数据 —— 有的话用这个（`sort` 口径，
-        与本地 `ep_index` 一致）；一条都没有才退回 Bangumi 收藏接口的
-        `ep_status`（那是 `ep` 口径，只在本地恰好也是 1~N 编号时才等价）。
-        只统计正片（`ep_index > 0`）：附加内容的排序值是
-        `main_max + 1000 + n`，算进去会得到上千的假集号。
+        返回 0 表示确实没有逐集记录，调用方可据此回退 ep_status。
         """
         local = self.max_watched_ep_index(subject_id)
         remote = 0
@@ -1724,26 +1238,9 @@ class Database:
         return max(local, remote)
 
     def subject_all_watched(self, subject_id: int) -> bool:
-        """是否**每一集**都看过：已看过集数 ≥ 官方正片数（`total_eps`）。
+        """是否已看完全部正片：已看集数 ≥ total_eps。
 
-        **判据是"集数 vs 集数"，不能拿集号去比**：
-            史莱姆第四季是跨季连续编号 —— 本地文件 `[S4][01_73]`…`[21_93]`、
-            Bangumi 集列表同样是 73~96，而 `total_eps` 是**本季 24 集**。
-            用户看到第 89 集（= 本季第 17 集）时，旧判据"最大集号 ≥
-            total_eps"就是 `89 >= 24` → 误判
-            "整部看完" → 本地与 Bangumi 双双被标成「看过」，条目从在看页
-            消失 ✗。只有集号恰好从 1 开始的番，这两个数才同量纲 ——
-            旧判据是靠这个巧合成立的。
-        改用"看过几集 vs 一共几集"（见 `subject_watched_ep_count`），
-        与编号从几开始无关。
-
-        这同时保住了原来那个取舍 —— **不按"本地文件全看过"判**：
-        本地 `episodes` 只有**扫描到的文件**，只扫到 5 个文件、番有 12 集
-        时，"本地 5 集全看过"不等于"整部看完"，会误判；而"看过集数 5 < 12"
-        仍然不判完结。
-
-        `total_eps` 缺失（未匹配 Bangumi / 数据没有）时**不判** ——
-        没有官方集数就没有"每集"的基准，宁可漏判不可误判。
+        按集数而非最大集号比较，兼容跨季连续编号；total_eps 为 0 时不判完结。
         """
         subj = self.get_subject(subject_id)
         if subj is None:
@@ -1754,49 +1251,23 @@ class Database:
         return self.subject_watched_ep_count(subject_id) >= total
 
     def list_local_ep_indices(self, subject_id: int) -> set[float]:
-        """本地已有集数序号集合（F19 三层查重第一层）。"""
+        """本地已有集数序号集合（三层查重第一层）。"""
         with self._cursor() as cur:
             cur.execute(
                 "SELECT ep_index FROM episodes WHERE subject_id=?", (subject_id,)
             )
             return {float(r["ep_index"]) for r in cur.fetchall() if r["ep_index"] is not None}
 
-    # ---------- F18：在看缓存 ----------
+    # ---------- 在看缓存 ----------
     def replace_inprogress_cache(self, items: list[dict],
                                  truncated: bool = False) -> None:
-        """整体替换在看缓存（先清后插，保证与线上一致）。
+        """整体替换收藏缓存并顺带对齐 subjects.collect_type。
 
-        **两个时间字段别搞混**（v4 起分列存储）：
-            updated_at            —— 本次写入时刻（整批相同），供 TTL 判断
-            collection_updated_at —— Bangumi 的收藏修改时间（逐条不同），
-                                     供「最近 N 部」排序
-        早期版本只存前者，导致「最近 N 部」实际退化成「按名字排序的前 N 部」。
-
-        **顺带把 `subjects.collect_type` 与这批新数据对齐**（同一事务，
-        见末尾那条 UPDATE）：详情页的状态选择器读的是那一列，
-        而它可能来自"上次同步"甚至更早（`cached_collect_type` 那条快路径
-        也会写它）。不在这里对齐的话，用户改过收藏后本地会一直显示旧状态，
-        且因为"有值就不再回查"而**永远不会自愈**。
-
-        **但"这批新数据"不一定比本地新**：这次拉取本身是刚发生的，可它
-        反映的是**服务端那条收藏当前的状态** —— 而本地可能刚刚因"自动
-        完结"显式写过一次，那一次还没推到服务端（推送是后台线程，可能
-        还没落地 / 失败）。无条件搬运就会把刚写的值盖回旧的。所以搬运带
-        一个"谁更新"的判据（见 _COLLECT_TYPE_BACKFILL_SQL）：本地显式
-        设过、且服务端那条收藏比它旧的，跳过；同时上面那段 `local_marks`
-        保住 `local_at` 不被整表重建抹掉（抹掉就等于判据失效）。
-
-        `truncated=True` 表示这次拉取触顶截断（见 `iter_user_collections`
-        的 max_items）：此时**不会**把"名单外的条目"当成"已取消收藏"，
-        见下面第 ② 步的说明。
+        truncated=True 时跳过「名单外即取消收藏」的清理（拉取触顶截断）。
         """
         now = _now()
         with self._cursor() as cur:
-            # **先把 `local_at` 留下来**：下面的 `DELETE` + 重插会把它
-            # 一起清掉（INSERT 语句里没有这一列 → 新行该列为 NULL），
-            # 而它的语义是"本地什么时候显式设过状态"，**与"这一批缓存
-            # 什么时候拉的"无关**，不该被整表同步抹掉 ——
-            # 抹掉就等于回填防线失效，本地刚写的状态又会被旧缓存盖回去。
+            # 先保留 local_at：DELETE + 重插会清掉它，而它只由本地写入维护。
             local_marks = {
                 int(r["bangumi_id"]): r["local_at"]
                 for r in cur.execute(
@@ -1829,26 +1300,10 @@ class Database:
                     if it.get("bangumi_id")
                 ],
             )
-            # ① 把**这次拉到的**状态写回 subjects.collect_type（同一条 SQL
-            # 也用于 v10 迁移）。只覆盖"缓存里有行"的条目：名单外的条目
-            # 保持原快照，不会被清成"未知"。
-            #
-            # 不带参数：例外判据靠缓存行自己的 `collection_updated_at` 与
-            # `local_at` 两个时刻，与"本次同步是什么时候跑的"无关
-            # （见 _COLLECT_TYPE_BACKFILL_SQL）。
+            # ① 缓存里有的条目写回本地快照（例外判据见 _COLLECT_TYPE_BACKFILL_SQL）。
             cur.execute(_COLLECT_TYPE_BACKFILL_SQL)
-            # ② 这次拉取是全量的（除触顶截断），所以**名单里没有的已匹配条目
-            # = 服务端已不在收藏里** → 本地快照清成 0（"未知"）。
-            #
-            # **不做这一步会留下幽灵**：用户取消收藏后，本地快照仍是「在看」，
-            # 「在看」页会把它当"本地标记的条目"继续列出来（见 LibraryBridge
-            # 的合并段），而缓存里早已没有它 —— 一部已经取消收藏的番永远挂着。
-            # 用整库的判据（而不是"与上一轮缓存比差集"）：后者漏掉
-            # "更早以前就消失、当时没清干净"的遗留
-            #
-            # **截断时跳过**（`truncated`）：拉取触顶（MAX_ITEMS）时，
-            # 名单外的条目不代表"已取消收藏"，只是没拉到 —— 此时宁可留着
-            # 旧值，也不能把真实状态批量清掉。
+            # ② 全量拉取下名单外的已匹配条目视为已取消收藏，本地清为未知；
+            #    截断时名单不完整，跳过以保留旧值。
             if not truncated:
                 cur.execute(_COLLECT_TYPE_CLEAR_STALE_SQL)
                 if cur.rowcount:
@@ -1858,15 +1313,10 @@ class Database:
     def load_inprogress_cache(
         self, collect_type: Optional[int] = None
     ) -> list[InProgressItem]:
-        """按「Bangumi 收藏修改时间」倒序列出。
+        """按 Bangumi 收藏修改时间倒序列出缓存。
 
-        `collect_type` 给定时只取该状态（2 = 看过，3 = 在看）。
-        **表里两类都有**：收藏页要 `collect_type=2`（页面标题就是「看过」），
-        动态页的候选则要全部（见 `InProgressBridge`）—— 所以调用方必须
-        按用途明确传参，别默认拿全量。
-
-        排序用 COALESCE 兜住老库迁移后的 NULL/空值（回落到缓存写入时间），
-        这样迁移当天也不会把顺序打乱成"未知"。
+        Args:
+            collect_type: 只取该状态（2=看过，3=在看）；None 取全部。
         """
         where, params = "", ()
         if collect_type is not None:
@@ -1884,14 +1334,7 @@ class Database:
                 """,
                 params,
             )
-            # **只取数据类认识的列**。
-            #
-            # 原先直接 `InProgressItem(**dict(r))`，而这里是 `SELECT *` ——
-            # 一旦表里加了新列（v15 加了 `local_at`）而数据类还没跟上，
-            # 构造就会抛 `TypeError: unexpected keyword argument 'local_at'`，
-            # 整个在看列表变成空、界面显示"暂无在看条目" ✗。
-            # 这种"加一列就炸"的耦合没必要：按数据类字段过滤一遍，
-            # 多出来的列直接忽略，以后加列不会再把它炸掉。
+            # 只取数据类认识的列，表新增列不会导致构造报 TypeError。
             fields = {f.name for f in dc_fields(InProgressItem)}
             return [
                 InProgressItem(**{k: v for k, v in dict(r).items()
@@ -1912,19 +1355,56 @@ class Database:
                 return None
             return (datetime.now(dt.tzinfo) - dt).total_seconds()
 
+    # ---------- 更新文案缓存 ----------
+    #
+    # 更新文案缓存与 schema_version 同放 meta 表，只存一条。
+    _UPDATE_NOTES_KEY = "update_notes"
+
+    def load_update_notes(self, tag: str) -> str:
+        """读取与 tag 匹配的缓存更新内容，不匹配或无缓存时返回空串。
+
+        Args:
+            tag: 远端版本号。
+        """
+        with self._cursor() as cur:
+            cur.execute("SELECT value FROM meta WHERE key=?",
+                        (self._UPDATE_NOTES_KEY,))
+            row = cur.fetchone()
+        if not row or not row["value"]:
+            return ""
+        try:
+            data = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return ""
+        if not isinstance(data, dict) or str(data.get("tag") or "") != tag.strip():
+            return ""
+        return str(data.get("notes") or "")
+
+    def save_update_notes(self, tag: str, notes: str) -> None:
+        """按版本号覆盖保存更新内容；空正文或空版本号时删除旧缓存。
+
+        Args:
+            tag: 远端版本号。
+            notes: 「更新内容」小节的 Markdown 正文。
+        """
+        key = self._UPDATE_NOTES_KEY
+        with self._cursor() as cur:
+            if not tag.strip() or not notes:
+                cur.execute("DELETE FROM meta WHERE key=?", (key,))
+                return
+            cur.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (key, json.dumps({"tag": tag.strip(), "notes": notes},
+                                 ensure_ascii=False)),
+            )
+
     # ---------- 排名 / 评分刷新 ----------
     #
-    # 用 `meta` 表存"上次刷新排名的时间"，与 `schema_version` 同表 ——
-    # 只有一两个键，不值得为它单独建表。
+    # 排名/评分刷新时间存在 meta 表（只有一两个键，不单独建表）。
     _RANK_REFRESH_KEY = "rank_refreshed_at"
 
     def rank_refresh_age(self) -> Optional[float]:
-        """距上次刷新排名多少秒；从未刷新过返回 None。
-
-        **返回 None 与"很大"要区分开**：
-          - None = 从没刷新过（升级后第一次启动就是这种）→ 该刷新；
-          - 数值 = 距上次的秒数，调用方与阈值比较。
-        """
+        """距上次刷新排名多少秒；从未刷新过返回 None。"""
         with self._cursor() as cur:
             cur.execute("SELECT value FROM meta WHERE key=?",
                         (self._RANK_REFRESH_KEY,))
@@ -1946,11 +1426,7 @@ class Database:
             )
 
     def subjects_needing_rank(self) -> list[tuple[int, int]]:
-        """需要刷新排名/评分的条目：`[(本地 id, bangumi_id), ...]`。
-
-        **只取已匹配 Bangumi 的**：没有 `bangumi_id` 就没地方查。
-        **不按"是否已有值"过滤**：排名的意义就是"能变"，已经有的也要刷新。
-        """
+        """需要刷新排名/评分的已匹配条目：`[(本地 id, bangumi_id), ...]`。"""
         with self._cursor() as cur:
             cur.execute(
                 "SELECT id, bangumi_id FROM subjects "
@@ -1962,27 +1438,17 @@ class Database:
 
     def update_rank_score(self, subject_id: int, rank: Optional[int],
                           score: Optional[float]) -> None:
-        """只更新 rank / score 两列（不动 updated_at）。
-
-        **为什么不碰 `updated_at`**：那是"元数据变更时间"，被海报墙的
-        "最近添加"之类的语义依赖；排名天天在变，若每次刷新都刷它，
-        那些依赖它的地方会集体失真。
-        """
+        """只更新 rank / score 两列（不动 updated_at）。"""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE subjects SET rank=?, score=? WHERE id=?",
                 (rank, score, int(subject_id)),
             )
 
-    # ---------- F20：集级观看记录 ----------
+    # ---------- 集级观看记录 ----------
     @staticmethod
     def _watched_ep_rows(items: list[dict]) -> list[tuple]:
-        """集级记录 dict → executemany 用的元组序列。
-
-        入参每项：
-            { "bangumi_ep_id", "bangumi_id", "subject_id",
-              "subject_name", "ep_index", "ep_name", "watched_at" }
-        """
+        """集级记录 dict → executemany 用的元组序列。"""
         return [
             (
                 int(it.get("bangumi_ep_id") or 0),
@@ -2004,20 +1470,9 @@ class Database:
         collection_updated_at: str,
         ep_status: int,
     ) -> None:
-        """**按单部**替换集级记录，并写入同步水位（同一个事务）。
+        """按单部替换集级记录并写入同步水位（同一事务）。
 
-        为什么不再整表替换：同步已改成增量的 —— 每次只重拉"收藏变过 +
-        在看 + 超期"的那十几部，整表 DELETE 会把没重拉的部的历史一起抹掉。
-
-        **入参为空也要执行**（与旧的整表版本相反）：调用方只在"请求成功"
-        时调这里，而"成功但这部确实没有逐集标记"是个**终态答案** —— 必须
-        落水位，否则下次还会重拉它（见 ep_sync_state 表的说明）。
-        "请求成功但记录被过滤光了"这种情况由调用方拦下、根本不调这里。
-
-        水位必须与记录在**同一个 `with self._cursor()`** 里：危险方向是
-        "水位写了、记录没写"（该部永远不再同步）；反过来只是下次重拉。
-
-        `ep_rows` 直接用 `len(rows)`，不接受外部传入 —— 避免两处口径不一致。
+        入参为空也要执行（成功但无记录也是终态），水位与记录必须同事务。
         """
         rows = self._watched_ep_rows(items)
         with self._cursor() as cur:
@@ -2054,8 +1509,8 @@ class Database:
     def list_watched_episodes(self, limit: int = 5000) -> list[dict]:
         """按标记时间倒序列出集级观看记录。
 
-        默认上限 5000：全量同步后本表约 1000+ 行，
-        旧默认 500 会静默截断掉历史。动态页的分页在 QML 侧做，这里给足。
+        Args:
+            limit: 最大返回行数，默认 5000 以容纳全量历史。
         """
         with self._cursor() as cur:
             cur.execute(
@@ -2074,24 +1529,12 @@ class Database:
     def pending_uploads(
         self, subject_ids: Optional[list[int]] = None
     ) -> dict[int, list[dict]]:
-        """**本地看过、本地未确认同步**的集（实际是否已标由上传前 GET 核对）。
+        """本地看过且本地未确认同步的集（候选判据，上传前还会 GET 核对）。
 
-        返回 `{subject_id: [{episode_id, bangumi_ep_id, ep_index, ep_title}]}`
-        （`episode_id` 是本地 `episodes.id` —— 小窗的勾选单位）。
-
-        **「待补传」的判据只在这里定义一次**（小窗里的数字、按钮上的数字、
-        实际上传时的筛选，三处都走这一个查询）—— 否则口径一旦分叉，
-        用户会看到"显示 3 条却只传了 1 条"这类对不上的现象 ✗。
-
-        判据三条件（缺一不可）：
-            episodes.watched = 1        —— 本地确实看过
-            episodes.bangumi_ep_id > 0  —— 有对应集号（没有就传不了）
-            watched_episodes 里没有该集 —— 本地未确认同步过
-
-        **第三条件只是候选判据，不等于"Bangumi 上确实没标"**：这张表只在
-        客户端收到成功响应后才写；上一次 PATCH 可能已生效但响应读超时。
-        真正发 PATCH 前，`_UploadWorker` 会 GET 远端逐集收藏再核一遍
-        （已经是 type=2 的集直接写回本表、不重复标记）。
+        Args:
+            subject_ids: 限定条目，None 取全部。
+        Returns:
+            `{subject_id: [{episode_id, bangumi_ep_id, ep_index, ep_title}]}`。
         """
         where, params = "", []
         if subject_ids:
@@ -2127,8 +1570,7 @@ class Database:
     def blocked_upload_counts(
         self, subject_ids: Optional[list[int]] = None
     ) -> dict[int, int]:
-        """`{subject_id: 本地看过但没有集号、无法补传的集数}`。
-        """
+        """`{subject_id: 本地看过但没有集号、无法补传的集数}`。"""
         where, params = "", []
         if subject_ids:
             ids = [int(i) for i in subject_ids if i]
@@ -2149,17 +1591,7 @@ class Database:
             return {int(r["sid"]): int(r["n"]) for r in cur.fetchall()}
 
     def upsert_watched_episodes(self, items: list[dict]) -> int:
-        """按集 upsert 集级记录（**上传成功后立刻写回本地**）。
-
-        为什么需要它：补传成功后，本地 `watched_episodes` 里还没有这一集 ——
-        动态页那一行要等**下一次集级同步**才会多出 `bgm` 标记 ✗。
-        用户刚点完「上传」却看不到任何变化，会以为没生效。
-        这里直接按 `bangumi_ep_id` upsert：不必等同步，界面立刻就是对的 ✓
-        （下一次同步会拉到同一集并覆盖，值一致 ✓）。
-
-        `watched_at` 由调用方给（补传用**上传时刻** —— 与 Bangumi 网页一致，
-        因为服务端记的就是那一刻）。
-        """
+        """按 bangumi_ep_id upsert 集级记录（上传成功后立刻写回本地）。"""
         rows = self._watched_ep_rows(items)
         if not rows:
             return 0
@@ -2175,23 +1607,8 @@ class Database:
             )
             return len(rows)
 
-    # 注：曾经有过一个 `bump_cached_ep_status()`（补传后把集号写进
-    # `inprogress_cache.ep_status` 好让「在看」页立刻涨一集），**已删除**。
-    # 那一列的语义是 Bangumi 的 `ep_status` = **本季第几集**，而上传元数据里的
-    # `ep_index` 是**全系列累计集号** —— 史莱姆第四季（本地 73~96、`total_eps`
-    # 24）补传第 95 集就把 "95" 写进去，页面显示成 "95 / 24 集"。
-    # 而且根本没必要：那一页的进度取 `max(缓存, 本地已看最大
-    # 集号)`，补传的集在上传前就是本地 `watched=1` 了；要修的是"页面不重算"，
-    # 见 `InProgressBridge._on_upload_finished` 的 1b 说明。
-
     def watched_episode_ids(self, bangumi_id: int) -> set[int]:
-        """该条目在**本地记录里**已标记「看过」的集 ID 集合。
-
-        **注意：这是本地缓存的 Bangumi 状态，不等于远端当前真相。**
-        客户端收到成功响应才会写 `watched_episodes`；上一次 PATCH 可能已
-        生效、但响应读超时。真正要重发写入前，`_UploadWorker` 会用
-        `GET /v0/users/-/collections/{bid}/episodes` 核对远端再决定。
-        """
+        """本地记录里已标记看过的集 ID 集合（不等于远端真相，重发前须核对）。"""
         with self._cursor() as cur:
             cur.execute(
                 "SELECT bangumi_ep_id FROM watched_episodes WHERE bangumi_id=?",
@@ -2200,20 +1617,19 @@ class Database:
             return {int(r["bangumi_ep_id"]) for r in cur.fetchall()}
 
     def clear_watched_episodes(self) -> None:
+        """清空集级观看记录。"""
         with self._cursor() as cur:
             cur.execute("DELETE FROM watched_episodes")
 
     def count_watched_episodes(self) -> int:
+        """返回集级观看记录条数。"""
         with self._cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM watched_episodes")
             return int(cur.fetchone()["n"])
 
-    # ---------- F20：同步水位 ----------
+    # ---------- 同步水位 ----------
     def load_ep_sync_state(self) -> dict[int, EpSyncState]:
-        """读出全部水位，供 `sync_candidates()` 判断哪些部要重拉。
-
-        一次查完（一部一行，量级与收藏数同级），不要在候选循环里逐部查。
-        """
+        """一次读出全部水位，供 `sync_candidates()` 判断哪些部要重拉。"""
         with self._cursor() as cur:
             cur.execute("SELECT * FROM ep_sync_state")
             return {
@@ -2222,17 +1638,12 @@ class Database:
             }
 
     def clear_ep_sync_state(self) -> None:
-        """清空水位（"强制全量重新同步"的入口）。
-
-        **注意**：单独清水位会让所有条目在下一次刷新时重拉一遍，这是
-        预期行为；但**不要**与 `clear_watched_episodes()` 的语义搞混 ——
-        见 `replace_subject_watched_episodes` 的说明。
-        """
+        """清空水位（强制全量重新同步）；不影响 watched_episodes。"""
         with self._cursor() as cur:
             cur.execute("DELETE FROM ep_sync_state")
 
     def clear_ep_sync_state_for(self, bangumi_id: int) -> None:
-        """让**单个**条目下次刷新时重拉（本软件自己标记完一集后调用）。"""
+        """让单个条目下次刷新时重拉（本软件自己标记完一集后调用）。"""
         with self._cursor() as cur:
             cur.execute(
                 "DELETE FROM ep_sync_state WHERE bangumi_id=?",
@@ -2240,11 +1651,12 @@ class Database:
             )
 
     def count_ep_sync_state(self) -> int:
+        """返回水位行数。"""
         with self._cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM ep_sync_state")
             return int(cur.fetchone()["n"])
 
-    # ---------- F19：订阅源 ----------
+    # ---------- 订阅源 ----------
     def add_rss_source(
         self,
         name: str,
@@ -2253,6 +1665,7 @@ class Database:
         bangumi_id: Optional[int] = None,
         rule: str = "new_only",
     ) -> int:
+        """新增或更新订阅源（按 url 去重），返回 id。"""
         with self._cursor() as cur:
             cur.execute(
                 """
@@ -2268,6 +1681,7 @@ class Database:
             return int(cur.fetchone()["id"])
 
     def list_rss_sources(self, only_enabled: bool = False) -> list[RssSource]:
+        """列出订阅源，可按启用状态过滤。"""
         sql = "SELECT * FROM rss_sources"
         if only_enabled:
             sql += " WHERE enabled=1"
@@ -2278,14 +1692,14 @@ class Database:
             for r in cur.fetchall():
                 d = dict(r)
                 d["enabled"] = bool(d["enabled"])
-                # SQLite 里是 0/1 整数，转成 bool（与 enabled 同样处理，
-                # 否则 QML 侧拿到 0/1 判断真假虽然也能用，但类型不一致）
+                # SQLite 存 0/1，统一转 bool 与 enabled 保持一致。
                 if "downloader_saved" in d:
                     d["downloader_saved"] = bool(d["downloader_saved"])
                 out.append(RssSource(**d))
             return out
 
     def update_rss_source(self, source_id: int, **fields: Any) -> None:
+        """按白名单字段更新订阅源。"""
         allowed = {
             "name", "url", "local_subject_id", "bangumi_id", "enabled",
             "rule", "last_poll_at", "last_error",
@@ -2305,27 +1719,16 @@ class Database:
             )
 
     def delete_rss_source(self, source_id: int) -> None:
+        """删除订阅源。"""
         with self._cursor() as cur:
             cur.execute("DELETE FROM rss_sources WHERE id=?", (source_id,))
 
-    # ---------- F19：下载记录 ----------
-    # 视为"已下载过、不必重试"的状态。
-    #
-    # **为什么要把 failed 排除在外**：查询原先只看"有没有这一行"，
-    # 于是**失败过的集永远不再重试**。
-    # 失败是**过程状态**、不是终态：修好配置/代码后应当能自动重试。
-    #
-    # 反过来 `skipped` 要算"已处理"（那是"本地已有该集、故意不下"的正常结果），
-    # `pending` 也算（已入库等用户确认，重复判定只会刷屏）。
+    # ---------- 下载记录 ----------
+    # 视为「已下载过、不必重试」的状态；failed 不算，修好后应可重试。
     _DOWNLOADED_STATES = ("pending", "pushed", "downloading", "done", "skipped")
 
     def is_episode_downloaded(self, source_id: int, ep_index: float) -> bool:
-        """第三层查重：该订阅的该集是否**已有有效的下载记录**。
-
-        失败（`failed`）的记录不算 —— 见 `_DOWNLOADED_STATES` 的说明，
-        否则修好问题后那几集永远不会重试。失败记录会在下一轮重新判定时
-        被 `add_download_record` 的 upsert 覆盖（状态回到 pending）。
-        """
+        """第三层查重：该订阅的该集是否已有有效的下载记录（failed 不算）。"""
         marks = ",".join("?" for _ in self._DOWNLOADED_STATES)
         with self._cursor() as cur:
             cur.execute(
@@ -2345,9 +1748,7 @@ class Database:
         subject_id: Optional[int] = None,
         status: str = "pending",
     ) -> int:
-        # **重写记录时清空 last_error**：同一个 (source, ep) 再次入库说明
-        # 是重新判定的新一轮，上次的失败原因不该继续挂着（否则修好之后
-        # 界面还显示旧的错）。见建表处关于 last_error 的说明。
+        """写入/更新下载记录并返回 id；重置 last_error 与 scanned_at。"""
         now = _now()
         with self._cursor() as cur:
             cur.execute(
@@ -2360,33 +1761,10 @@ class Database:
                     torrent_title=excluded.torrent_title,
                     magnet=excluded.magnet,
                     status=excluded.status,
-                    -- subject_id 也要跟着刷新，否则记录一建好就**冻结在
-                    -- 当时的绑定上**：用户改绑/删条目重建之后，这一行
-                    -- 永远指向旧 id（实况：订阅 #28 已绑 1044，12 条记录
-                    -- 还写着不存在的 1043，于是每轮"下载完自动扫描"都
-                    -- 解析不到条目、静默失败，磁盘上已有的 4 集永远进不了库）。
-                    --
-                    -- 用 COALESCE 而不是直接覆盖：`judge` 的
-                    -- `local_subject_id or _match_local_subject(title)` 在
-                    -- "未绑定且标题匹配落空"的那一轮会给出空值，直接覆盖
-                    -- 会把一个好绑定**擦掉** —— 那是比"陈旧"更糟的新漂移。
+                    -- 刷新指向且不擦掉已有绑定（未匹配轮次会给出空值）
                     subject_id=COALESCE(excluded.subject_id, download_history.subject_id),
                     last_error='',
-                    -- **重新下发 = 新一轮，上一轮的"已扫过"作废**。
-                    --
-                    -- `scanned_at` 的语义是"这一轮的下载已经被扫进库了"。
-                    -- 记录被重新入库说明它**又要下一遍**（文件被删了、
-                    -- 条目重建了、上次下到一半失败），上一轮的结论对
-                    -- 这一轮不成立 —— 不清的话，这条记录会**永远**停在
-                    -- `scanned_at` 上，下完也不会再扫。
-                    --
-                    -- 实况：记录 #341（第 2 集）10-12 扫过一次，之后文件没了、
-                    -- 被重新判成"缺集"下发（status 回到 pushed），但
-                    -- `scanned_at` 还挂着 10-12 那个时间戳 —— 于是第 2 集
-                    -- 下到磁盘上了却永远入不了库，而其余 7 集都正常。
-                    --
-                    -- 与 `last_error` 同一个道理（见上面那段说明），
-                    -- 早先只清了 `last_error`、漏了 `scanned_at`。
+                    -- 重新下发属于新一轮，清除上一轮的已扫标记
                     scanned_at=NULL,
                     updated_at=excluded.updated_at
                 """,
@@ -2406,12 +1784,7 @@ class Database:
         torrent_hash: str = "",
         last_error: Optional[str] = None,
     ) -> None:
-        """更新记录状态；`last_error` 非 None 时一并写入失败原因。
-
-        `last_error=None`（默认）表示"不动这一列" —— 成功路径不该去清它
-        （写入成功时本来就该保持空串，而失败重试成功时由 status 覆盖语义），
-        只有失败路径才显式传原因。
-        """
+        """更新记录状态；last_error 非 None 时才写入失败原因。"""
         with self._cursor() as cur:
             sets = ["status=?", "updated_at=?"]
             args: list = [status, _now()]
@@ -2428,15 +1801,7 @@ class Database:
             )
 
     def mark_download_scanned(self, record_id: int) -> None:
-        """标记该下载记录**已因"下载完成"触发过自动扫描**（v14）。
-
-        内存集合一重启就没了，而已下完的 qB 任务还在，
-        于是每次启动都重扫一遍。这一列让它成为**跨会话**的事实。
-
-        **只在"扫描真的发起了"之后调**（见 RssBridge._maybe_scan_completed）：
-        如果扫描被"正在扫描中"拒绝，就不该标记 —— 否则那一条永远不会再被扫，
-        新集就漏了。调用方负责这个时序。
-        """
+        """标记该下载记录已因下载完成触发过自动扫描；须在扫描真正发起后调用。"""
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE download_history SET scanned_at=?, updated_at=? WHERE id=?",
@@ -2445,22 +1810,9 @@ class Database:
 
     def set_download_records_subject(self, record_ids: list[int],
                                      subject_id: Optional[int]) -> int:
-        """把若干下载记录的 `subject_id` 修正为**当前解析出来的**本地条目。
+        """把若干下载记录的 subject_id 修正为当前解析出的本地条目。
 
-        **为什么需要**：`download_history.subject_id` 是**写入那一刻的快照**，
-        而订阅的绑定之后可能变过（改绑、条目被删后重建）。快照一旦指向
-        不存在的条目，"下载完自动扫描"就永远解析不出该扫谁 —— 每轮白试，
-        而且不留日志（见 RssBridge._maybe_scan_completed）。
-
-        **为什么不复用 `add_download_record`**：那是"重新判新"的入口，
-        会顺带重置 status / last_error（见那里的说明）；这里只**修正指向**。
-
-        **绝不能碰 status / scanned_at**：调用方可能在"记录还在下载中"
-        的时候修正它（条目指向错了与此无关）。一次图省事的覆盖会把
-        `pushed` 误写成别的状态，让"下完自动扫描"的闸门判断全乱。
-
-        `subject_id` 为假值写 NULL（与 `delete_subject` 里"置 NULL"的
-        哨兵一致）。返回受影响行数，便于调用方记日志。
+        不碰 status 与 scanned_at（调用时记录可能仍在下载中）。
         """
         ids = [int(i) for i in record_ids if i]
         if not ids:
@@ -2475,16 +1827,9 @@ class Database:
             return int(cur.rowcount or 0)
 
     def list_downloads(self, source_id: Optional[int] = None) -> list[DownloadRecord]:
-        """下载记录，**按下载时间倒序**（最新在下发时排最前）。
+        """下载记录，按创建时间倒序（同秒按集号倒序）。
 
-        早先按 `ep_index DESC` 排：不同订阅的记录会按"第几集"交错在一起
-        （EP3、EP3、EP2、EP2…），几周前的 EP2 老记录还会夹在今天的 EP3
-        与 EP1 之间 —— 看起来像"凭空多了几条"。
-
-        `created_at` 是记录**第一次入库**的时间，重新下发（同一
-        source+ep 的 UPSERT）不会改它，所以顺序不会因为状态更新而跳动。
-        同一秒入库的（同一次轮询）再用 `ep_index DESC` 排，保持
-        "新集在上"的阅读顺序。
+        重新下发不改 created_at，顺序不会因状态更新而跳动。
         """
         with self._cursor() as cur:
             if source_id is None:
@@ -2500,6 +1845,7 @@ class Database:
             return [DownloadRecord(**dict(r)) for r in cur.fetchall()]
 
     def count_downloads_by_status(self, source_id: int) -> dict[str, int]:
+        """按状态统计该订阅的下载记录数。"""
         with self._cursor() as cur:
             cur.execute(
                 """

@@ -21,6 +21,7 @@ from PySide6.QtGui import QDesktopServices
 
 from app import __version__
 from app.core.config import Config
+from app.core.database import Database
 from app.core.update_check import (
     ISSUES_NEW, RELEASES_PAGE, REPO_PAGE, UpdateInfo, auto_check_due,
     fetch_latest, load_known_newer, mark_auto_checked, remember_latest,
@@ -118,11 +119,14 @@ class AppMenuBridge(QObject):
     #: 需要用户立刻注意的错误（顶部提示条）
     alertMessage = Signal(str)
 
-    def __init__(self, config: Config, parent: QObject | None = None) -> None:
+    def __init__(self, config: Config, db: Database,
+                 parent: QObject | None = None) -> None:
         super().__init__(parent)
         # 两件事都要读它：自动检查"今天的份"的记账、以及红点的还原/落盘
         # （见 update_check 里那段说明）。
         self._config = config
+        # 更新内容正文按版本号缓存在 meta 表，限流兜底与重启后仍可展示。
+        self._db = db
         self._worker: _UpdateWorker | None = None
         self._download_worker: _DownloadWorker | None = None
         # 上次运行查到的新版本号 → **开软件就先把红点还原出来**，
@@ -141,6 +145,9 @@ class AppMenuBridge(QObject):
         #: | "no_release" | "failed"
         self._check_state = "idle"
         self._check_error = ""
+        #: 新版 Release 的「更新内容」小节（Markdown）及其来源状态
+        self._update_notes = ""
+        self._update_notes_state = ""
         # ---- 应用内更新状态（QML 更新小窗绑定）----
         self._pending_info: UpdateInfo | None = None
         self._installer_path: Path | None = None
@@ -197,6 +204,16 @@ class AppMenuBridge(QObject):
     def updateCheckError(self) -> str:
         """检查更新失败的原因（空串 = 没有错误）。"""
         return self._check_error
+
+    @Property(str, notify=updateCheckChanged)
+    def updateNotes(self) -> str:
+        """新版本 Release 的「更新内容」小节（Markdown；拿不到时为空串）。"""
+        return self._update_notes
+
+    @Property(str, notify=updateCheckChanged)
+    def updateNotesState(self) -> str:
+        """更新内容来源：ok / cached / empty / rate_limited（无新版时为空串）。"""
+        return self._update_notes_state
 
     @Property(bool, constant=True)
     def installSupported(self) -> bool:
@@ -393,6 +410,29 @@ class AppMenuBridge(QObject):
         self._check_error = error
         self.updateCheckChanged.emit()
 
+    def _set_update_notes(self, notes: str, state: str) -> None:
+        """设置新版本更新内容及其来源状态，变化时通知小窗。"""
+        if self._update_notes == notes and self._update_notes_state == state:
+            return
+        self._update_notes = notes
+        self._update_notes_state = state
+        self.updateCheckChanged.emit()
+
+    def _save_cached_notes(self, tag: str, notes: str) -> None:
+        """写入/清除更新内容缓存，失败只记日志不打断检查流程。"""
+        try:
+            self._db.save_update_notes(tag, notes)
+        except Exception as e:            # noqa: BLE001 —— 缓存只是锦上添花
+            log.info("保存更新内容缓存失败：%s", e)
+
+    def _cached_notes(self, tag: str) -> str:
+        """读取与 tag 匹配的缓存正文，失败按无缓存处理。"""
+        try:
+            return self._db.load_update_notes(tag)
+        except Exception as e:            # noqa: BLE001 —— 缓存只是锦上添花
+            log.info("读取更新内容缓存失败：%s", e)
+            return ""
+
     def _set_update_state(
         self,
         state: str,
@@ -489,6 +529,9 @@ class AppMenuBridge(QObject):
         # 否则断网一次红点就没了。
         if info.state == "newer":
             remember_latest(self._config, info.tag)
+            # 自动那次的正文也落盘：之后手动检查遇限流可直接用这份缓存
+            if info.notes:
+                self._save_cached_notes(info.tag, info.notes)
             if self._latest_tag != info.tag:
                 self._latest_tag = info.tag
                 self.latestTagChanged.emit()
@@ -497,6 +540,7 @@ class AppMenuBridge(QObject):
                 self.hasUpdateChanged.emit()
         elif info.state == "latest":
             remember_latest(self._config)
+            self._save_cached_notes("", "")
             if self._has_update:
                 self._has_update = False
                 self.hasUpdateChanged.emit()
@@ -509,16 +553,25 @@ class AppMenuBridge(QObject):
 
         log.info("手动检查更新：%s", info)
         if info.state == "newer":
-            # 有新版：小窗展示版本信息并下载；无安装包资产时小窗提供打开发布页入口
+            # 有新版：小窗展示版本信息与更新内容并下载；无安装包资产时提供打开发布页入口
+            notes, notes_state = info.notes, info.notes_state
+            if not notes and notes_state == "rate_limited":
+                cached = self._cached_notes(info.tag)
+                if cached:
+                    notes, notes_state = cached, "cached"
+            self._set_update_notes(notes, notes_state)
             self._set_check_state(
                 "available" if self._can_self_update(info)
                 else "available_external")
             self._prepare_update_prompt(info)
         elif info.state == "latest":
+            self._set_update_notes("", "")
             self._set_check_state("latest")
         elif info.state == "no_release":
+            self._set_update_notes("", "")
             self._set_check_state("no_release")
         else:
+            self._set_update_notes("", "")
             msg = info.error or "未知原因"
             log.info("检查更新失败：%s", msg)
             self._set_check_state("failed", error=msg)

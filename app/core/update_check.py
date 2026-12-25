@@ -49,6 +49,8 @@ class UpdateInfo:
 
     asset_url 为空表示发布未附带安装包或状态不是 "newer"；
     asset_digest 形如 `sha256:<hex>`，重定向兜底路径下为空串。
+    notes 是 Release 正文的「更新内容」小节（Markdown），notes_state 表示
+    来源：ok / empty（发布未写正文）/ rate_limited（重定向兜底拿不到正文）。
     """
 
     state: str
@@ -59,6 +61,39 @@ class UpdateInfo:
     asset_name: str = ""
     asset_size: int = 0
     asset_digest: str = ""
+    notes: str = ""
+    notes_state: str = ""
+
+
+#: Release 正文模板里的更新内容小节标题；找不到时退而展示整篇正文。
+_NOTES_HEADING_RE = re.compile(r"^\s{0,3}##\s*更新内容\s*#*\s*$")
+_SECTION_END_RE = re.compile(r"^\s{0,3}#{1,2}\s+\S")
+
+
+def extract_release_notes(body: str) -> str:
+    """截取 Release 正文的「更新内容」小节，无该标题时返回整篇正文。
+
+    Args:
+        body: GitHub Release 正文（Markdown）。
+
+    Returns:
+        小节内容（已去首尾空白）；正文为空时返回空串。
+    """
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    lines = text.split("\n")
+    start = next(
+        (i + 1 for i, line in enumerate(lines) if _NOTES_HEADING_RE.match(line)),
+        -1,
+    )
+    if start < 0:
+        return text
+    end = next(
+        (i for i in range(start, len(lines)) if _SECTION_END_RE.match(lines[i])),
+        len(lines),
+    )
+    return "\n".join(lines[start:end]).strip()
 
 
 def pick_setup_asset(assets: object, tag: str = "") -> dict | None:
@@ -170,7 +205,8 @@ def _fetch_latest_via_redirect(timeout: float, proxy: str) -> UpdateInfo | None:
         return UpdateInfo(state, tag=tag, url=url)
     name, asset_url = _build_asset_url(tag)
     return UpdateInfo(state, tag=tag, url=url,
-                      asset_url=asset_url, asset_name=name)
+                      asset_url=asset_url, asset_name=name,
+                      notes_state="rate_limited")
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -284,12 +320,19 @@ def fetch_latest(timeout: float = TIMEOUT, proxy: str = "") -> UpdateInfo:
     asset = pick_setup_asset(data.get("assets"), tag) if state == "newer" else None
     if asset is None and state == "newer":
         log.info("检查更新：发布 %s 里没有找到安装包资产", tag)
+    notes = ""
+    notes_state = ""
+    if state == "newer":
+        notes = extract_release_notes(str(data.get("body") or ""))
+        notes_state = "ok" if notes else "empty"
     return UpdateInfo(
         state, tag=tag, url=url,
         asset_url=str(asset.get("browser_download_url") or "") if asset else "",
         asset_name=str(asset.get("name") or "") if asset else "",
         asset_size=_asset_int(asset, "size"),
         asset_digest=str(asset.get("digest") or "") if asset else "",
+        notes=notes,
+        notes_state=notes_state,
     )
 
 

@@ -145,7 +145,7 @@ class QmlApp:
             self.player_bridge.recheckAutoComplete)
         self.rss_bridge = RssBridge(self.db, self.config, self.api)
         # 状态栏「更多」菜单（自动检查更新的"一天一次"记账在配置里）
-        self.app_menu_bridge = AppMenuBridge(self.config)
+        self.app_menu_bridge = AppMenuBridge(self.config, self.db)
 
         # ---- RSS 轮询下载 ----
         self.qb_client = self._build_qb_client()
