@@ -269,7 +269,7 @@ Item {
                 visible: root.bangumiEnabled
                 options: [
                     { "label": "仅本地", "value": "local" },
-                    { "label": "本地 + Bangumi", "value": "merged" }
+                    { "label": "全部记录", "value": "merged" }
                 ]
                 currentValue: root.source
                 onSelected: function (value) {
@@ -362,26 +362,35 @@ Item {
                     anchors.rightMargin: Theme.spacingMd
                     spacing: Theme.spacingSm
 
-                    // 序号徽标：两种来源都用 EP + 集号，来源区分靠 tag。
-                    Rectangle {
+                    // 序号徽标放进固定列宽的槽位，让各行动漫名左边缘上下对齐并与徽标拉开距离。
+                    Item {
+                        id: epBadgeSlot
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.max(28, epLabel.implicitWidth + 10)
+                        width: Math.max(76, epBadge.width)
                         height: 20
-                        radius: Theme.radiusSm
-                        color: Theme.accentSoft
 
-                        Text {
-                            id: epLabel
-                            anchors.centerIn: parent
-                            text: "EP" + root.fmtIndex(modelData.item.epIndex)
-                            color: Theme.accent
-                            font.pixelSize: Theme.fontXs
+                        Rectangle {
+                            id: epBadge
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(28, epLabel.implicitWidth + 10)
+                            height: 20
+                            radius: Theme.radiusSm
+                            color: Theme.accentSoft
+
+                            Text {
+                                id: epLabel
+                                anchors.centerIn: parent
+                                text: "EP" + root.fmtIndex(modelData.item.epIndex)
+                                color: Theme.accent
+                                font.pixelSize: Theme.fontXs
+                            }
                         }
                     }
 
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.round((parent.width - 40) * 0.42)
+                        width: Math.round((parent.width - 84) * 0.42)
                         text: modelData.item.subjectName
                         color: Theme.textPrimary
                         font.pixelSize: Theme.fontMd
