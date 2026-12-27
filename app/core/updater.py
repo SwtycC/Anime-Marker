@@ -24,8 +24,6 @@ from pathlib import Path
 from threading import Event
 from typing import Callable
 
-import requests
-
 from app import USER_AGENT
 from app.core.bangumi_api import describe_connection_error
 from app.core.update_check import parse_version
@@ -113,6 +111,7 @@ def download_installer(
     if cancel is not None and cancel.is_set():
         return DownloadResult(cancelled=True, error="已取消下载")
 
+    import requests
     part = dest.with_name(dest.name + ".part")
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)

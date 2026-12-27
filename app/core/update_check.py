@@ -14,8 +14,6 @@ from dataclasses import dataclass
 from datetime import date
 from urllib.parse import quote, unquote, urlparse
 
-import requests
-
 from app import USER_AGENT, __version__
 from app.core.bangumi_api import describe_connection_error, is_server_side_error
 
@@ -172,6 +170,7 @@ def _fetch_latest_via_redirect(timeout: float, proxy: str) -> UpdateInfo | None:
     Returns:
         按命名约定构造资产信息的 UpdateInfo；失败返回 None。
     """
+    import requests
     try:
         resp = requests.get(
             RELEASES_LATEST,
@@ -254,6 +253,7 @@ def _proxy_hint(exc: Exception, proxy: str) -> str:
         return ""
     if proxy:
         return f" —— 已走代理 {proxy.split('://')[-1]}"
+    import requests
     try:
         env = requests.utils.get_environ_proxies(API_LATEST) or {}
     except Exception:                  # pragma: no cover - 防御性
@@ -272,6 +272,7 @@ def fetch_latest(timeout: float = TIMEOUT, proxy: str = "") -> UpdateInfo:
     Returns:
         UpdateInfo；API 限流时自动走重定向兜底。
     """
+    import requests
     try:
         resp = requests.get(
             API_LATEST,

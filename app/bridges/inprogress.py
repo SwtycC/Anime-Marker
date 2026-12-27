@@ -11,8 +11,6 @@ import threading
 from datetime import datetime
 from typing import Optional
 
-import requests
-from requests.adapters import HTTPAdapter
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
 from app.core.bangumi_api import (
@@ -315,6 +313,8 @@ class _EpisodeWorker(NamedThread):
 
         def session_for_thread():
             """返回当前线程专属的 Session（复制认证头与代理，不带重试）。"""
+            import requests
+            from requests.adapters import HTTPAdapter
             s = getattr(local, "session", None)
             if s is None:
                 s = requests.Session()

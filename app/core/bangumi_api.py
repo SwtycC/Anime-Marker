@@ -8,11 +8,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from typing import Any, Optional
-
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 from app import USER_AGENT
 from app.utils import bgm_log
@@ -481,20 +478,51 @@ class BangumiClient:
         self.has_token = bool(token)
         self._configured_username = (username or "").strip()
         self._resolved_username = ""
-        self.session = requests.Session()
-        # **fast_probe：给"交互式探测"用的快速模式**（设置页「检测」按钮）。
-        # 默认策略会把连接超时重试 4 次，用户得盯着转圈几十秒；而一次连不上
-        # 结论就定了，重试改变不了什么，所以这里不重试。
-        if fast_probe:
+        self._token = token
+        self._proxy = proxy
+        self._user_agent = user_agent
+        self._fast_probe = fast_probe
+        self._fast_batch = fast_batch
+        self._session_lock = threading.Lock()
+        self._session = None
+        self._write_session_obj = None
+
+    @property
+    def session(self):
+        """读会话（首次访问时延迟创建）。"""
+        self._ensure_sessions()
+        return self._session
+
+    @property
+    def _write_session(self):
+        """写会话（首次访问时延迟创建）。"""
+        self._ensure_sessions()
+        return self._write_session_obj
+
+    def _ensure_sessions(self) -> None:
+        """首次访问会话时再导入 requests 并创建读写会话。"""
+        if self._session is not None:
+            return
+        with self._session_lock:
+            if self._session is not None:
+                return
+            self._create_sessions()
+
+    def _create_sessions(self) -> None:
+        """创建读写会话；调用方需持有 _session_lock。"""
+        import requests
+        from requests.adapters import HTTPAdapter
+        from urllib3.util.retry import Retry
+
+        # fast_probe（设置页检测）不重试；fast_batch（标题补全）只对 GET 重试 1 次。
+        if self._fast_probe:
             retry = Retry(
                 total=0,
                 backoff_factor=0,
                 status_forcelist=(),
                 allowed_methods=frozenset(["GET"]),
             )
-        elif fast_batch:
-            # 后台补全专用：快速失败，失败交给调度器退避（见参数说明）。
-            # 只允许 GET：补全只读，重试任何写操作都没有必要。
+        elif self._fast_batch:
             retry = Retry(
                 total=1, connect=1, read=1,
                 backoff_factor=0.5,
@@ -502,64 +530,44 @@ class BangumiClient:
                 allowed_methods=frozenset(["GET"]),
             )
         else:
-            # connect=1：连不上重试几乎不改变结论，多试只是多等。
-            # read=3：读超时可能是服务端偶发慢，重试有意义。
-            #
-            # 本会话只承担**读**（GET + 语义为读的 POST）。会写数据的方法
-            # 不能列进 `allowed_methods`：写请求读超时后服务端可能已生效，
-            # 重发会在动态里留下重复记录（见 `_write_session`）。
+            # 读会话允许 GET 与只读 POST；写会话不重试读超时，避免重复产生动态。
             retry = Retry(
                 total=3, connect=1, read=3,
                 backoff_factor=0.5,
                 status_forcelist=(429, 500, 502, 503, 504),
-                # 读会话也承载"只读 POST"：`search_subjects` 的搜索端点在
-                # 官方 spec 里就是 POST，但语义是读，重试是安全的。
-                # 真正会写数据的 POST/PATCH 走下面的 `_write_session`。
                 allowed_methods=frozenset(["GET", "POST"]),
             )
         adapter = HTTPAdapter(max_retries=retry)
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
-
-        self.session.headers.update({
-            "User-Agent": user_agent,
+        read_session = requests.Session()
+        read_session.mount("https://", adapter)
+        read_session.mount("http://", adapter)
+        read_session.headers.update({
+            "User-Agent": self._user_agent,
             "Accept": "application/json",
         })
-        if token:
-            self.session.headers["Authorization"] = f"Bearer {token}"
-        if proxy:
-            self.session.proxies = {"http": proxy, "https": proxy}
-            # ---- **必须同时关掉 trust_env** ----
-            # 只设 `session.proxies` 不够：requests 在 `merge_environment_settings`
-            # 里会把系统代理 setdefault 进去，而合并时 request 级（环境那份）赢，
-            # 于是设置页填的代理会被「Internet 选项」里那个顶掉。
-            #
-            # 语义：填了 → 只用填的（trust_env=False）；留空 → 不动，走系统代理。
-            # 代价是 `REQUESTS_CA_BUNDLE` 之类的环境证书设置不再生效（本应用没用到）。
-            # 这个会话也被封面下载复用，一并受益。
-            self.session.trust_env = False
+        if self._token:
+            read_session.headers["Authorization"] = f"Bearer {self._token}"
+        if self._proxy:
+            read_session.proxies = {"http": self._proxy, "https": self._proxy}
+            # 必须同时关 trust_env，否则系统代理会顶掉设置页填写的代理。
+            read_session.trust_env = False
 
-        # ---- 写请求专用会话 ----
-        #
-        # 按"会不会写数据"分，而不是按方法名 —— 同一个 POST 既可能写（改收藏）
-        # 也可能读（搜索）。
-        #
-        # 写请求的读超时**一律不重试**（可能已生效，重发会在动态里多一条
-        # 「看过 ep.N」），5xx 也不重试（状态未知，交给上层核对远端）；
-        # 只有连接错误按 connect=1 重试一次。认证头 / 代理与读会话一致。
         write_retry = Retry(
             total=1, connect=1, read=0,
             backoff_factor=0.5,
             status_forcelist=(),
             allowed_methods=frozenset(),
         )
-        self._write_session = requests.Session()
+        write_session = requests.Session()
         wadapter = HTTPAdapter(max_retries=write_retry)
-        self._write_session.mount("https://", wadapter)
-        self._write_session.mount("http://", wadapter)
-        self._write_session.headers.update(dict(self.session.headers))
-        self._write_session.proxies = dict(self.session.proxies)
-        self._write_session.trust_env = self.session.trust_env
+        write_session.mount("https://", wadapter)
+        write_session.mount("http://", wadapter)
+        write_session.headers.update(dict(read_session.headers))
+        write_session.proxies = dict(read_session.proxies)
+        write_session.trust_env = read_session.trust_env
+
+        self._session = read_session
+        self._write_session_obj = write_session
 
     # ---------- 底层 ----------
     @staticmethod
@@ -581,6 +589,7 @@ class BangumiClient:
             raise BangumiDisabledError("Bangumi 已关闭（请在设置页启用）")
 
     def _get(self, path: str, **params: Any) -> Any:
+        import requests
         self._require_enabled()
         url = f"{self.api_base}{path}"
         label = self._subject_label(path, params)
@@ -620,6 +629,7 @@ class BangumiClient:
         **读超时不自动重试**：服务端可能已生效，重发前必须先核对远端
         （见 `bridges/inprogress._UploadWorker`）。
         """
+        import requests
         self._require_enabled()
         url = f"{self.api_base}{path}"
         label = self._subject_label(path, {})
@@ -642,6 +652,7 @@ class BangumiClient:
         `read_only=True` 用于语义是读、方法却是 POST 的端点（搜索）：走读会话、
         允许重试；默认走写会话（读超时 / 5xx 不自动重发）。
         """
+        import requests
         self._require_enabled()
         url = f"{self.api_base}{path}"
         # POST 的订阅 ID 在 body / 路径里，这里只处理路径形式（如标记单集已看）
@@ -681,6 +692,7 @@ class BangumiClient:
         `session.proxies` 为空时要查 `get_environ_proxies`，否则会把
         "用着系统代理"误报成"未走代理"。
         """
+        import requests
         hint = describe_connection_error(exc)
         if not hint:
             return str(exc)
