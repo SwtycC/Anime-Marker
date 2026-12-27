@@ -10,7 +10,7 @@
 入口：`python main.py`（`run_qml.py` 为兼容转发）。
 """
 
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 
 # Bangumi API 要求的 User-Agent。
 #
