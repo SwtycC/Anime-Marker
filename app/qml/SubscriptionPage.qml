@@ -3,12 +3,10 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 
-// rss / library / settingsBridge 是 Python 注入的上下文属性，静态检查看不到它们。
+// rss / library / settingsBridge 由 Python 注入，qmllint 看不到；全局关闭 unqualified 告警。
 // qmllint disable unqualified
 
-// 订阅页：RSS 订阅源管理与下载记录。
-// 顶部「添加订阅」展开内联表单；每条显示名称/地址/绑定条目/判新规则/下载统计/开关，
-// 行尾操作为下载器、绑定、编辑、删除。
+// 订阅页：RSS 订阅源管理与下载记录；卡片含绑定、规则、开关与下载器/绑定/编辑/删除操作。
 Item {
     id: root
 
@@ -24,9 +22,8 @@ Item {
     // 绑定弹窗里搜索框的关键词（存成小写，比较时不再重复转）
     property string bindQuery: ""
 
-    /// 「下载完自动扫描」解析不出对应条目的记录，按订阅聚合（sourceId → count）。
-    /// 这类记录会永久卡在「下完了却扫不进库」，还会被 new_only 当成新集重复下发；
-    /// 唯一自愈手段是用户重新绑定该订阅，故必须让他看得见。
+    // 「下载完自动扫描」解析不出对应条目的记录，按订阅聚合（sourceId → count）。
+    // 这类记录永远扫不进库且会被 new_only 重复下发，只能靠重新绑定自愈，故需展示给用户。
     readonly property var unresolvedMap: {
         const m = ({})
         const list = (typeof rss !== "undefined" && rss)
@@ -36,12 +33,11 @@ Item {
         return m
     }
 
-    /// 某个订阅有多少条记录解析不出条目（0 = 正常）。
+    // 某个订阅有多少条记录解析不出条目（0 = 正常）。
     function unresolvedCount(sourceId) {
         return root.unresolvedMap[sourceId] || 0
     }
-    // 过滤后的可绑定条目（绑定弹窗列表用），口径同海报墙：标题/原名/中文名/系列名/别名。
-    // 必须写成 property 而非函数：property 参与绑定追踪，搜索词变化时才会重算。
+    // 过滤后的可绑定条目；property 参与绑定追踪，搜索词变化时才会重算。
     readonly property var filteredLinkableSubjects: {
         const q = root.bindQuery
         if (q === "")
@@ -67,8 +63,7 @@ Item {
 
     signal statusMessage(string text)
 
-    /// 请求打开某个本地条目的详情页（由 Main.qml 接）。
-    /// 传本地主键 localSubjectId（与详情页 load(sid) 同一 id 空间）；未绑定时为 0，标签不可点。
+    // 请求打开本地条目详情页（由 Main.qml 接）；参数为本地主键 localSubjectId，未绑定为 0。
     signal subjectClicked(int subjectId)
 
     Flickable {
@@ -99,7 +94,7 @@ Item {
                 width: parent.width
                 spacing: Theme.spacingMd
 
-                // 宽度 = 行宽 − 所有右侧按钮 − 间距；以后加按钮必须同步这里。
+                // 宽度手动扣除右侧三个按钮与间距；加按钮时必须同步这里。
                 Column {
                     width: parent.width - pollBtn.width - addBtn.width
                            - downloadBtn.width - Theme.spacingMd * 3
@@ -112,7 +107,7 @@ Item {
                         font.weight: Font.DemiBold
                     }
 
-                    // 状态行：条数 + 上次检查时间/结果（见 RssBridge.pollStatus）。
+                    // 条数 + 上次检查时间与结果（见 RssBridge.pollStatus）。
                     Text {
                         width: parent.width
                         text: {
@@ -129,7 +124,7 @@ Item {
                     }
                 }
 
-                // 「立即检查」：手动触发一次轮询；检查期间禁用，后端也拒绝并发。
+                // 手动轮询；检查期间禁用，后端也拒绝并发。
                 AppButton {
                     id: pollBtn
                     objectName: "rssPollBtn"
@@ -148,7 +143,7 @@ Item {
                     text: root.showDownloads ? "隐藏记录" : "下载记录"
                     onClicked: {
                         root.showDownloads = !root.showDownloads
-                        // 打开记录时顺手拉一次进度（失败静默），否则要等下一次轮询。
+                        // 打开记录时顺手刷新一次进度，否则要等下一轮。
                         if (root.showDownloads && typeof rss !== "undefined" && rss)
                             rss.refreshTorrents()
                     }
@@ -160,7 +155,6 @@ Item {
                     text: root.addFormVisible ? "取消" : "添加订阅"
                     onClicked: {
                         root.addFormVisible = !root.addFormVisible
-                        // 只切换 addFormVisible，不影响编辑状态。
                         if (root.addFormVisible)
                             addForm.setValues("", "", "new_only")
                     }
@@ -173,12 +167,11 @@ Item {
                 color: Theme.border
             }
 
-            // ---- 新增表单（只服务新增；编辑表单在卡片下方内联展开）----
+            // ---- 新增表单（编辑表单在卡片下方内联展开）----
             SubscriptionForm {
                 id: addForm
                 objectName: "subAddForm"
                 width: parent.width
-                // 只看 addFormVisible：新增与编辑是独立面板，可同时在屏幕上。
                 visible: root.addFormVisible
                 title: "添加订阅"
                 ruleValue: "new_only"
@@ -209,7 +202,6 @@ Item {
                         height: cardColumn.implicitHeight + Theme.spacingMd * 2
                         color: Theme.surfaceBg
                         border.width: Theme.lineThin
-                        // 编辑中的卡片描边换成主题色：一眼看出在改哪一条
                         border.color: editing ? Theme.accent : Theme.border
                         radius: Theme.radiusMd
 
@@ -221,7 +213,6 @@ Item {
                             anchors.margins: Theme.spacingMd
                             spacing: Theme.spacingXs
 
-                            // 第一行：名称 + 绑定 + 开关 + 操作
                             Row {
                                 width: parent.width
                                 spacing: Theme.spacingSm
@@ -237,8 +228,7 @@ Item {
                                     elide: Text.ElideRight
                                 }
 
-                                // 绑定标签（点击进入详情页）：悬停底色往主题色压深 + 手型光标，
-                                // 用 mix 而非降透明度以保持不透明。
+                                // 悬停用 mix 压深而非降透明度，保持底色不透明。
                                 Rectangle {
                                     id: bindChip
                                     anchors.verticalCenter: parent.verticalCenter
@@ -251,7 +241,7 @@ Item {
                                                        Theme.accent, 0.45)
                                            : Theme.accentSoft
 
-                                    /// 未绑定（localSubjectId=0）时不可点，避免将来改显示条件后点到无效 id。
+                                    // 未绑定时不可点，避免改显示条件后点到无效 id。
                                     readonly property bool clickable:
                                         (sourceCard.modelData.localSubjectId || 0) > 0
                                     readonly property bool hovered:
@@ -282,9 +272,7 @@ Item {
                                     }
                                 }
 
-                                // ---- 弹簧：把「启用」推到最右侧 ----
-                                // Row 不认 Layout.fillWidth（那是 RowLayout 的附加属性），只能用显式宽度：
-                                // 弹簧放在倒数第二，width = 父宽 − 自身 x − 开关宽 − 间距。
+                                // Row 不支持 Layout.fillWidth，弹簧宽度须显式扣除自身 x、开关宽与间距。
                                 Item {
                                     id: spring
                                     height: 1
@@ -306,7 +294,6 @@ Item {
                                 }
                             }
 
-                            // 第二行：地址
                             Text {
                                 width: parent.width
                                 text: sourceCard.modelData.url
@@ -315,7 +302,6 @@ Item {
                                 elide: Text.ElideMiddle
                             }
 
-                            // 第三行：规则 + 统计 + 错误
                             Row {
                                 width: parent.width
                                 spacing: Theme.spacingMd
@@ -344,7 +330,8 @@ Item {
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: parent.width - x
-                                    visible: sourceCard.modelData.lastError !== ""
+                                    visible: sourceCard.modelData.enabled
+                                             && sourceCard.modelData.lastError !== ""
                                     text: "⚠ " + sourceCard.modelData.lastError
                                     color: Theme.dangerColor
                                     font.pixelSize: Theme.fontSm
@@ -352,9 +339,7 @@ Item {
                                 }
                             }
 
-                            // ---- 第三行半：「下载完自动扫描」找不到条目的记录 ----
-                            // 这类记录不会自动入库，还会被 new_only 当成新集重复下发，只能靠重新绑定。
-                            // 用被动文字不弹窗（它来自后台轮询）；绑定一变后端会自动补扫。
+                            // 找不到条目的下载记录提示：不弹窗（来自后台校验），绑定一变后端会自动补扫。
                             Text {
                                 width: parent.width
                                 visible: root.unresolvedCount(sourceCard.modelData.id) > 0
@@ -368,12 +353,11 @@ Item {
                                 wrapMode: Text.WordWrap
                             }
 
-                            // 第四行：操作按钮
                             Row {
                                 spacing: Theme.spacingSm
                                 topPadding: Theme.spacingXs
 
-                                // 「下载器」放在三个按钮左边：它管下载行为，与右侧的订阅管理动作性质不同。
+                                // 下载行为与订阅管理动作分区，放最左。
                                 AppButton {
                                     objectName: "subDownloaderBtn"
                                     text: "下载器"
@@ -484,7 +468,7 @@ Item {
                 Text {
                     width: parent.width
                     visible: root.downloads.length === 0
-                    // 文案随有无订阅源变化，避免引导语与实际状态不符。
+                    // 空态文案随有无订阅源变化。
                     text: root.sources.length === 0
                           ? "还没有订阅源，添加并启用后会自动检查新集"
                           : "暂无下载记录 —— 点右上角「立即检查」试一次"
@@ -501,7 +485,6 @@ Item {
                         required property var modelData
 
                         width: parent.width
-                        // 高度 = 基础行 + 进度条行 + 失败原因行（两者可能同时出现）。
                         height: 36
                                 + (downloadRow.modelData.progress >= 0 ? 20 : 0)
                                 + (downloadRow.modelData.lastError !== "" ? 20 : 0)
@@ -519,7 +502,6 @@ Item {
                                 font.pixelSize: Theme.fontSm
                             }
 
-                            // 标题 + 进度条（竖排）
                             Column {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - 60 - rightPart.width
@@ -534,8 +516,7 @@ Item {
                                     elide: Text.ElideRight
                                 }
 
-                                // 只在拿到真实进度时显示（progress < 0 = 没查到），
-                                // 否则 0% 空条会让人以为卡住了。
+                                // progress < 0 表示没查到，隐藏进度条避免 0% 空条被误认为卡住。
                                 Row {
                                     width: parent.width
                                     spacing: Theme.spacingXs
@@ -578,7 +559,6 @@ Item {
                                     }
                                 }
 
-                                // 失败原因直接显示在记录上，不必翻日志。
                                 Text {
                                     width: parent.width
                                     visible: downloadRow.modelData.lastError !== ""
@@ -589,7 +569,6 @@ Item {
                                 }
                             }
 
-                            // 右侧：状态 + 「下发」按钮
                             Row {
                                 id: rightPart
                                 anchors.verticalCenter: parent.verticalCenter
@@ -605,7 +584,7 @@ Item {
                                     font.pixelSize: Theme.fontSm
                                 }
 
-                                // 「下发」只对待确认记录显示：已下发的再点只会重复添加同一种子。
+                                // 仅待确认记录显示「下发」，避免重复添加同一种子。
                                 AppButton {
                                     anchors.verticalCenter: parent.verticalCenter
                                     visible: downloadRow.modelData.canPush
@@ -633,18 +612,16 @@ Item {
         padding: Theme.spacingLg
         title: "绑定本地条目"
 
-        /// 把推断出的名称写进「新建条目」输入框。
-        /// newSubjectField 对文件根作用域不可见，故在此暴露方法供外层调用。
+        // 把推断出的名称写进新建输入框；newSubjectField 对根作用域不可见，故在此暴露方法。
         function setName(value) {
             newSubjectField.text = value || ""
             filledName = value || ""
         }
 
-        /// 「获取」的识别回显（由 rss.matchPreviewed 写入）。
-        /// 让用户在点「新建并绑定」前看到匹配到哪一部及原名/别名，认错可当场改名。
+        // 「获取」的识别回显（由 rss.matchPreviewed 写入），便于新建前确认匹配结果。
         property string matchInfo: ""
         property bool matchOk: false
-        /// Bangumi 总开关（关闭时"新建时匹配"禁用）
+        // Bangumi 总开关；关闭时「新建时匹配」禁用。
         property bool bangumiEnabled: true
 
         onAboutToShow: {
@@ -653,7 +630,7 @@ Item {
                 s = String(settingsBridge.getValue("bangumi.enabled", "true")).toLowerCase()
             bangumiEnabled = (s === "true" || s === "1" || s === "yes")
         }
-        /// 回显仅在输入框仍等于它时显示：改了名字那次识别即作废（后端判据相同）。
+        // 回显仅在输入框仍等于它时显示，改名后自动作废。
         property string filledName: ""
 
         function setMatchInfo(ok, text) {
@@ -682,9 +659,7 @@ Item {
                 font.pixelSize: Theme.fontSm
             }
 
-            // ---- 搜索框 ----
-            // 可绑定条目是整个媒体库，铺开太长；后端已把标题/原名/别名拼成 searchText，
-            // 这里一个 indexOf 即可按各语言名搜索。
+            // 后端已把标题/原名/别名拼成 searchText，单向过滤即可支持多语言名搜索。
             AppTextField {
                 id: bindSearch
                 objectName: "bindSearchField"
@@ -747,7 +722,7 @@ Item {
                 }
             }
 
-            // 空态分两种：无可绑定条目 vs 被搜索词过滤光，文案必须不同。
+            // 空态区分「没有可绑定条目」与「搜索无结果」。
             Text {
                 width: parent.width
                 visible: root.filteredLinkableSubjects.length === 0
@@ -759,9 +734,7 @@ Item {
                 wrapMode: Text.WordWrap
             }
 
-            // ---- 新建条目（「全部下载」场景）----
-            // 该规则下订阅源往往还没有本地条目，故提供从订阅源直接建条目的入口；
-            // 名称可先「获取」再改，Bangumi 关闭时跳过匹配。
+            // 「全部下载」场景下订阅源常无本地条目，提供直接新建入口；Bangumi 关闭时跳过匹配。
             Rectangle {
                 width: parent.width
                 height: Theme.lineThin
@@ -799,7 +772,7 @@ Item {
                             root.statusMessage("该订阅还没填地址，请先编辑补充")
                             return
                         }
-                        // 两次网络请求需要即时反馈，否则用户以为没点到又点一次。
+                        // 识别含两次网络请求，先回显进度避免用户重复点击。
                         bindDialog.setMatchInfo(true, "正在识别（抓订阅源 + 匹配 Bangumi）…")
                         rss.suggestSubjectName(src.url)
                     }
@@ -813,8 +786,7 @@ Item {
                     onClicked: {
                         if (typeof rss === "undefined" || !rss)
                             return
-                        // 不要写 root.matchBox：matchBox 是本组件作用域的 id，root 上没有该属性，
-                        // 取 .checked 会抛 TypeError 并中断 onClicked（表现为点了没反应）。
+                        // 不能写 root.matchBox：id 不在 root 作用域，取 .checked 会抛错并中断点击。
                         rss.createSubjectFromSource(
                             root.bindingId, newSubjectField.text.trim(),
                             matchBox.checked)
@@ -823,15 +795,14 @@ Item {
                 }
             }
 
-            // ---- 「获取」识别 + 预匹配回显 ----
-            // 说明认出的名字与匹配到哪一部（含原名与别名数）；改名后该行自动消失。
+            // 改名后该行自动消失。
             Text {
                 objectName: "bindMatchInfo"
                 width: parent.width
                 visible: bindDialog.matchInfo !== ""
                          && newSubjectField.text.trim() === bindDialog.filledName
                 text: bindDialog.matchInfo
-                // 匹配到 = 强调色（"认对了"），没匹配/失败 = 次要色（别当成错误）
+                // 匹配到用强调色，未匹配或失败用次要色。
                 color: bindDialog.matchOk ? Theme.accent : Theme.textTertiary
                 font.pixelSize: Theme.fontSm
                 wrapMode: Text.WordWrap
@@ -840,7 +811,7 @@ Item {
             CheckBoxLine {
                 id: matchBox
                 objectName: "matchOnCreateBox"
-                // 默认勾上（Bangumi 关闭时禁用并置为未勾选）
+                // 默认勾选；Bangumi 关闭时禁用并置为未勾选。
                 checked: bindDialog.bangumiEnabled
                 enabled: bindDialog.bangumiEnabled
                 text: bindDialog.bangumiEnabled
@@ -913,7 +884,7 @@ Item {
 
                 AppButton {
                     text: "删除"
-                    // 不可逆操作用红色 variant，避免用户顺手点下去。
+                    // 不可逆操作使用 danger 变体。
                     variant: "danger"
                     onClicked: {
                         if (typeof rss !== "undefined" && rss)
@@ -926,13 +897,14 @@ Item {
     }
 
     // ---- 逻辑 ----
-    /// 保存表单（新增或更新），参数由表单的 submitted 信号传入。
+    // 保存表单（新增或更新）。
     function saveForm(id, name, url, rule) {
         if (typeof rss === "undefined" || !rss)
             return
-        if (id > 0)
-            rss.updateSource(id, name, url, rule, true)
-        else
+        if (id > 0) {
+            let item = root.sourceById(id)
+            rss.updateSource(id, name, url, rule, item ? item.enabled : true)
+        } else
             rss.addSource(name, url, rule)
         root.addFormVisible = false
         root.editingId = 0
@@ -952,7 +924,7 @@ Item {
         return ""
     }
 
-    /// 按 id 取订阅源（新建条目时用它抓名称）。
+    // 按 id 取订阅源，取不到返回 null。
     function sourceById(id) {
         for (let i = 0; i < root.sources.length; i++) {
             if (root.sources[i].id === id)
@@ -965,7 +937,7 @@ Item {
         return (Math.round(v * 100) / 100).toString()
     }
 
-    /// 关键词是否命中该条目（q 已小写化）；口径同海报墙：标题/原名/中文名/系列名/别名。
+    // 关键词是否命中条目（q 已小写化）；口径同海报墙。
     function subjectMatches(item, q) {
         if (!item)
             return false
@@ -977,40 +949,36 @@ Item {
             || has(item.seriesName) || has(item.aliases)
     }
 
-    /// 滚动到指定位置（截图/诊断用）
+    // 滚动到指定位置（截图/诊断用）；y 为像素并被夹到可滚动范围。
     function scrollTo(y) {
         flick.contentY = Math.max(0, Math.min(y, flick.contentHeight - flick.height))
     }
 
-    // 桥接层消息 → 状态栏
+    // 桥接层消息转发到状态栏。
     Connections {
         target: typeof rss !== "undefined" && rss ? rss : null
         function onMessage(text) { root.statusMessage(text) }
         function onFailed(msg) { root.statusMessage(msg) }
-        // 推断出的番名 → 自动填入名称框。suggestSubjectName 有三个调用方（新增表单、
-        // 编辑表单、绑定弹窗），信号不带发起方，故三处都写（同一时刻只有一处可见）。
-        // editForm 在 Repeater delegate 内部，无订阅时为 undefined，访问会抛异常并中断
-        // handler，所以每个目标各自 try 包裹；bindDialog.setName 同理（id 对根作用域不可见）。
+        // suggestSubjectName 信号不带发起方，三处都写；editForm/bindDialog 在根作用域可能不可见，
+        // 各自 try 包裹避免抛异常中断 handler。
         function onTitleSuggested(sourceId, name) {
             try { addForm.setNameOnly(name) } catch (e) { /* 表单还没建 */ }
             try { editForm.setNameOnly(name) } catch (e) { /* delegate 未创建 */ }
             try { bindDialog.setName(name) } catch (e) { /* 同上 */ }
         }
-        // 「获取」的预匹配结果 → 弹窗小字；弹窗未打开时写入无副作用，下次打开会清掉。
+        // 「获取」的预匹配结果 → 弹窗小字。
         function onMatchPreviewed(ok, text) {
             try { bindDialog.setMatchInfo(ok, text) } catch (e) { /* 同上 */ }
         }
     }
 
-    // 切进本页时拉一次 qBittorrent 进度：数据源只在变更时通知，离开期间进度会过期。
+    // 切入本页时刷新 qBittorrent 进度，离开期间进度会过期。
     onVisibleChanged: {
         if (visible && typeof rss !== "undefined" && rss)
             rss.refreshTorrents()
     }
 
-    // ---- 下载进度自动刷新 ----
-    // 仅在记录面板打开且本页可见时运行，避免在别的页面空耗请求；
-    // 刷新异步且内部有重入保护，间隔设短也不会堆积。
+    // 仅在下载记录面板打开且本页可见时刷新，避免在别的页面空耗请求。
     Timer {
         id: progressTimer
         interval: 5000

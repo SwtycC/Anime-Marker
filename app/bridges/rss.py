@@ -906,14 +906,16 @@ class RssBridge(QObject):
             return False
         if rule not in RULES:
             rule = RULE_NEW_ONLY
+        vals = {
+            "name": (name or "").strip(),
+            "url": url,
+            "rule": rule,
+            "enabled": 1 if enabled else 0,
+        }
+        if not enabled:
+            vals["last_error"] = ""
         try:
-            self._db.update_rss_source(
-                source_id,
-                name=(name or "").strip(),
-                url=url,
-                rule=rule,
-                enabled=1 if enabled else 0,
-            )
+            self._db.update_rss_source(source_id, **vals)
         except Exception as e:
             log.exception("更新订阅源 %s 失败: %s", source_id, e)
             self.failed.emit(f"保存失败：{e}")
@@ -960,8 +962,11 @@ class RssBridge(QObject):
                  sid or "默认")
         self.reload()
 
-        # 保存后立即按新规则检查
-        if self._poll_running:
+        # 保存后立即按新规则检查；停用的订阅不触发抓取。
+        src = self._find_source(source_id)
+        if src is not None and not src.enabled:
+            self.message.emit("下载器设置已保存（订阅已停用，未检查）")
+        elif self._poll_running:
             self.message.emit("下载器设置已保存；当前正在检查，稍后自动生效")
         else:
             self.message.emit("下载器设置已保存，正在按新规则检查…")
@@ -1082,6 +1087,13 @@ class RssBridge(QObject):
             self._preview_items = []
             self.previewChanged.emit()
             return
+        if not src.enabled:
+            self._preview_hint = "订阅已停用，未抓取"
+            self._preview_items = []
+            self._preview_running = False
+            self.previewChanged.emit()
+            log.info("预览跳过已停用的订阅：#%s", source_id)
+            return
         if not (src.url or "").strip():
             self._preview_hint = "该订阅还没有填地址"
             self._preview_items = []
@@ -1142,9 +1154,11 @@ class RssBridge(QObject):
 
     @Slot(int, bool)
     def setEnabled(self, source_id: int, enabled: bool) -> None:
-        """仅切换启用状态（列表里的开关）。"""
+        """切换启用状态并清空旧错误（停用后不再抓取或显示旧失败）。"""
         try:
-            self._db.update_rss_source(source_id, enabled=1 if enabled else 0)
+            # 清空 last_error：停用后不该继续展示上次抓取的失败，重新启用时也从干净状态开始。
+            self._db.update_rss_source(
+                source_id, enabled=1 if enabled else 0, last_error="")
         except Exception as e:
             log.exception("切换订阅状态失败: %s", e)
             self.failed.emit(f"切换失败：{e}")
