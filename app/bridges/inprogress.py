@@ -444,9 +444,9 @@ class _UploadWorker(NamedThread):
     """逐条补传本地看过记录：每条目先 GET 核对远端再 PATCH，遇 401/403 整批中止。"""
 
     progress = Signal(int, int)               # (已处理, 总数)
-    # (成功数, 失败数, uploaded, already, already_times, failed, 中止原因)；
+    # (成功数, 失败数, uploaded, already, already_times, failed, 中止原因, 首个失败原因)；
     # 中止原因为空 = 正常跑完，非空 = Token 被拒整批中止。
-    finished_upload = Signal(int, int, object, object, object, object, str)
+    finished_upload = Signal(int, int, object, object, object, object, str, str)
 
     def __init__(
         self,
@@ -470,6 +470,7 @@ class _UploadWorker(NamedThread):
         already_times: dict[int, dict[int, str]] = {}
         failed: dict[int, list[int]] = {}
         aborted = ""            # 非空 = Token 被拒，整批中止（见类说明）
+        fail_reason = ""        # 首个失败原因，供状态栏提示
         for bid, eps in self.tasks:
             if aborted:
                 break
@@ -493,10 +494,13 @@ class _UploadWorker(NamedThread):
                             bid, total - done)
                 self.progress.emit(total, total)   # 让进度条走完，别停在半路
                 self.finished_upload.emit(ok, fail, uploaded, already,
-                                          already_times, failed, aborted)
+                                          already_times, failed, aborted,
+                                          fail_reason)
                 return
             except Exception as e:
                 # 无法确认远端状态：整条目跳过，避免盲发重复标记
+                if not fail_reason:
+                    fail_reason = str(e)
                 ids = [int(x["bangumi_ep_id"]) for x in eps]
                 fail += len(ids)
                 failed.setdefault(int(bid), []).extend(ids)
@@ -548,9 +552,12 @@ class _UploadWorker(NamedThread):
                                 bid, ep.get("ep_index"), total - done - 1)
                     self.progress.emit(total, total)   # 让进度条走完，别停在半路
                     self.finished_upload.emit(ok, fail, uploaded, already,
-                                              already_times, failed, aborted)
+                                              already_times, failed, aborted,
+                                              fail_reason)
                     return
                 except Exception as e:
+                    if not fail_reason:
+                        fail_reason = str(e)
                     fail += 1
                     failed.setdefault(int(bid), []).append(eid)
                     attempted.add(eid)
@@ -563,7 +570,7 @@ class _UploadWorker(NamedThread):
                  "（涉及 %s 个条目）",
                  ok, n_already, fail, len(uploaded) + len(already) + len(failed))
         self.finished_upload.emit(ok, fail, uploaded, already,
-                                  already_times, failed, "")
+                                  already_times, failed, "", fail_reason)
 
 
 class _ResolveUserWorker(NamedThread):
@@ -611,6 +618,7 @@ class InProgressBridge(QObject):
     failed = Signal(str)          # 错误文案
     message = Signal(str)         # 中间进度文案（状态栏）
     notice = Signal(str)          # 手动触发的结论文案（顶部提示框）
+    uploadFailed = Signal(str)    # 自动补传失败提示（状态栏，含失败原因）
     # Token → username 解析完成：ok, username, nickname, message
     # （设置页「检测」按钮用，异步回传，见 resolveUsername）
     usernameResolved = Signal(bool, str, str, str)
@@ -1087,6 +1095,7 @@ class InProgressBridge(QObject):
             tasks, meta, unmatched, blocked = self._collect_upload_tasks(None)
         except Exception as e:
             log.exception("自动补传：准备待传清单失败: %s", e)
+            self.uploadFailed.emit(f"自动上传失败：准备待传清单失败：{e}")
             return
         if not tasks:
             self._auto_retry_index = 0
@@ -1155,18 +1164,29 @@ class InProgressBridge(QObject):
         if total and (done == total or done % max(1, total // 5) == 0):
             self._notify_upload(f"补传中… {done}/{total}")
 
+    def _notify_auto_upload_failed(self, fail: int, fail_names: list[str],
+                                   reason: str, next_step: str) -> None:
+        """自动补传失败时发出状态栏提示（原因在前，保留记录与重试说明在后）。"""
+        reason = " ".join(str(reason or "未知原因").split())
+        names = "、".join(fail_names)
+        detail = f"{fail} 集" + (f" · {names}" if names else "")
+        self.uploadFailed.emit(
+            f"自动上传失败：{reason}（{detail}；本地记录已保留，{next_step}）")
+
     def _on_upload_finished(self, ok: int, fail: int,
                             uploaded: dict | None = None,
                             already: dict | None = None,
                             already_times: dict | None = None,
                             failed: dict | None = None,
-                            aborted: str = "") -> None:
+                            aborted: str = "",
+                            fail_reason: str = "") -> None:
         """补传结束：写回本地、清水位、回调自动完结并按失败排重试。
 
         Args:
             uploaded: PATCH 成功的 {bangumi_id: [eid]}，watched_at 取上传时刻。
             already: 远端已是 type=2 的 {bangumi_id: [eid]}，watched_at 取远端时间。
             aborted: 非空表示 Token 被拒、整批中止。
+            fail_reason: 首个失败原因（可为空串）。
         """
         n_already = sum(len(v) for v in (already or {}).values())
 
@@ -1247,6 +1267,10 @@ class InProgressBridge(QObject):
             self._notify_upload(f"补传中止：{aborted}{tail}")
             if not self._upload_manual:
                 log.warning("自动补传中止：%s%s", aborted, tail)
+                # Token 失效时手动上传也会被拒，只能引导去设置页换 Token
+                self.uploadFailed.emit(
+                    f"自动上传失败：{aborted}（本地记录已保留，"
+                    "换好 Token 并保存后会自动重试）")
             return
         auto_on = self._config.getbool("bangumi", "auto_upload", True)
         if fail:
@@ -1280,9 +1304,15 @@ class InProgressBridge(QObject):
             self._auto_retry_index += 1
             log.info("自动补传：%s 集未传成功，%s 秒后按退避重试",
                      fail, delay // 1000)
+            if not self._upload_manual:
+                self._notify_auto_upload_failed(
+                    fail, fail_names, fail_reason, f"{delay // 1000} 秒后自动重试")
             self._schedule_auto_upload(delay)
         else:
             self._auto_retry_index = 0
+            if fail and not self._upload_manual:
+                self._notify_auto_upload_failed(
+                    fail, fail_names, fail_reason, "可在「动态」页手动上传")
 
     @Slot(str)
     def resolveUsername(self, token: str = "") -> None:
