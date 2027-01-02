@@ -3,10 +3,10 @@ import QtQuick.Controls
 import QtQuick.Effects
 import QtQuick.Window      // Screen.devicePixelRatio（layer.textureSize 用）
 
-// 海报卡片：固定尺寸、封面等比缩放居中、标题单行省略。
-//
-// 尺寸与旧版 PosterCard（app/ui/widgets.py）保持一致：宽 × 1.4 为封面区，
-// 文本区固定 56px，确保迁移前后视觉一致。
+// posterMaskUrl 由 Python 注入，qmllint 看不到；关闭 unqualified 告警。
+// qmllint disable unqualified
+
+// 海报卡片：固定尺寸、封面等比裁切、标题/集数单行省略。
 Rectangle {
     id: root
 
@@ -15,24 +15,14 @@ Rectangle {
     property string meta: ""
     property string coverUrl: ""
     property string matchState: "auto"    // auto | manual | pending
-    /// Bangumi 条目 id（0 = 没连上 Bangumi）。角标只看这个值，见 badgeText。
+    // Bangumi 条目 id（0 = 未连接 Bangumi）；角标判据只看它。
     property int bangumiId: 0
     property int posterWidth: Theme.posterWidth
 
     signal clicked(int subjectId)
 
-    /// 角标文案（空串 = 不显示角标）。
-    ///
-    /// **判据是 `bangumiId` 而不是 `matchState`**：
-    /// `match_state='manual'` 只说明"关联是用户手动指定的"，它既可能是
-    /// 手动匹配/「新建并绑定」成功、**已经拉到封面·集数·tag** 的条目，
-    /// 也可能是一条纯本地条目。旧版一律挂绿色「手动」，于是那张已经带
-    /// tag 的海报上"手动"两个字完全无从解释。
-    /// 现在角标只回答一个问题：**这条连上 Bangumi 了吗**。
-    ///   - 连上了（auto 或手动指定）→ 不挂角标，卡片自己就是完整的；
-    ///   - 没连上且是扫描留的待办 → 「待匹配」（橙，提示用户去匹配）；
-    ///   - 没连上但是用户自己建的本地条目 → 「本地」（灰，不是待办，
-    ///     只是说明它没有 Bangumi 侧的数据）。
+    // 角标判据是 bangumiId 而非 matchState：连上 Bangumi（自动或手动）不挂角标；
+    // 未连上且为扫描待办显示「待匹配」，用户自建的本地条目显示「本地」。
     readonly property string badgeText: root.bangumiId > 0
                                         ? ""
                                         : (root.matchState === "pending"
@@ -44,25 +34,18 @@ Rectangle {
     width: posterWidth
     height: coverHeight + Theme.posterTextHeight
 
-    // 卡片整体圆角：**四个角一致**。
-    //
-    // 改成四角一致的前提是**封面也裁了同弧度的圆角**（见 coverArea 的
-    // MultiEffect + posterMaskUrl）。否则上方两角会露出卡片底色 ——
-    // 深色海报上就是个刺眼的白缺口（这正是早期把上角做成直角的原因）。
+    // 四角圆角要求封面也裁出同弧度圆角，否则上两角会露出卡片底色。
     radius: Theme.radiusMd
     color: Theme.surfaceBg
     border.width: Theme.lineThin
     border.color: _hovered ? Theme.accent : Theme.border
 
-    // 开 clip 是为了让文本区/悬停高亮等子项在**下方圆角**处被裁掉，
-    // 否则子项会盖住圆角、露出尖角。
+    // 开 clip 让子项在下方圆角处被裁掉，避免露出尖角。
     clip: true
 
     Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
 
-    // 悬停轻微上浮，增强"可点击"暗示。
-    // 注意：不用 `y: hovered ? -3 : 0`，因为 y 由 Flow 布局掌管，
-    // 直接改 y 会与布局打架；改用 transform 位移。
+    // 悬停上浮用 transform 位移，避免直接改 y 与 Flow 布局冲突。
     transform: Translate {
         y: root._hovered ? -3 : 0
         Behavior on y { NumberAnimation { duration: Theme.durFast; easing.type: Easing.OutCubic } }
@@ -72,23 +55,12 @@ Rectangle {
         anchors.fill: parent
         spacing: 0
 
-        // ---- 封面区 ----
-        //
-        // 封面用 `MultiEffect` + **预制圆角遮罩图**裁成圆角，使四个角与
-        // 卡片的圆角一致。
-        //
-        // 遮罩必须是**天然带 alpha 的图片资源** —— 这也正是
-        // Qt Quick Controls 内部处理圆角/阴影的常规做法。
-        // 遮罩文件：resources/poster_mask.png（32×32，纯白不透明，
-        // **上两角** alpha=0 用来切圆角、**下两角**保持不透明），
-        // 由 qml_app.py 注入为 `posterMaskUrl`，打包时在 anime_marker.spec
-        // 的 datas 里单列。
+        // 封面用 MultiEffect + 预制圆角遮罩裁圆角；遮罩图 resources/poster_mask.png 由 Python 注入。
         Item {
             id: coverArea
             width: parent.width
             height: root.coverHeight
 
-            // 占位底（无封面时显示）
             Rectangle {
                 id: coverPlaceholder
                 anchors.fill: parent
@@ -96,43 +68,13 @@ Rectangle {
                 visible: !coverImage.visible
             }
 
-            // 封面本体：作为 coverEffect 的 source。
-            //
-            // **`layer.enabled` 对 source 是必需的**：遮罩类效果
-            // 需要 source 提供独立纹理，不开 layer 时遮罩会整体失效
-            // （四个角全变直角）。
-            //
-            // **`sourceSize` 才是"海报看着糊"的真正解药**。
-            // 不给它时，Qt 会把 1227×1736 的原图**整张**传上 GPU，再靠
-            // **一次双线性采样**缩到 200×280 —— 6 倍缩小只用 4 个纹素，
-            // 细节成片丢失、边缘出现块状锯齿，这就是用户看到的"比原图模糊"。
-            //
-            // 给成"显示尺寸的 2 倍"后，Qt 在**加载期**先把图缩到 2 倍尺寸
-            // （这一步用高质量滤波），GPU 只剩 2 倍缩小，重采样损失可忽略。
-            //
-            // 倍数实测（同一张封面缩到 200×280，与 LANCZOS 上限对比）：
-            //     不给 sourceSize   Laplacian 13467  梯度 35.8  ← 锯齿
-            //     ×1                Laplacian  2714  梯度 21.5  ← 偏糊
-            //     ×1.5              Laplacian  2224  梯度 20.3  ← 更糊
-            //     ×2                Laplacian  3431  梯度 22.9  ← 最接近上限
-            //     ×3                Laplacian  9128  梯度 31.0  ← 又开始锯齿
-            //     LANCZOS 上限       Laplacian  4308  梯度 25.7
-            // ×2 是拐点：再小则 Qt 那一步缩放太粗，再大则 GPU 缩小重新锯齿。
-            // （`mipmap: true` 也试过，Laplacian 1715 —— 比 ×1 还糊，弃用。）
-            //
-            // 乘 `Screen.devicePixelRatio` 是为了让"2 倍"始终相对**物理
-            // 像素**：DPR=1 时 200×280 的卡片解出 400×560，DPR=2 时是
-            // 800×1120。若写成"逻辑尺寸 ×2"，DPR=2 下就退化成上面的 ×1
-            // 档（偏糊），所以 DPR 因子不能省。
-            //
-            // 与 `layer.textureSize` 的分工别搞混：`textureSize` 决定
-            // **合成 FBO** 多大（1 倍物理像素），`sourceSize` 决定**解码**
-            // 多大（2 倍物理像素）。两者差 2 倍是刻意的。
+            // layer.enabled 为遮罩效果提供独立纹理；sourceSize 取显示尺寸 2 倍物理像素，
+            // 避免原图整张上传 GPU 后缩小发糊/锯齿；textureSize 仅决定 1× 物理像素的合成 FBO。
             Image {
                 id: coverImage
                 width: coverArea.width
                 height: coverArea.height
-                y: -height            // 由 coverEffect 负责显示，自身藏到屏外
+                y: -height            // 实际由 coverEffect 显示，自身藏到屏外
                 source: root.coverUrl
                 fillMode: Image.PreserveAspectCrop
                 asynchronous: true
@@ -142,36 +84,17 @@ Rectangle {
                 sourceSize.width: Math.round(width * Screen.devicePixelRatio * 2)
                 sourceSize.height: Math.round(height * Screen.devicePixelRatio * 2)
 
-                // 别顺手加 `mipmap: true`：
-                // 在**无 layer** 的探针里它确实有增益，但本卡片的 coverImage
-                // 开了 `layer`，mip 选择会被放大到整张原图上 —— 真应用
-                // Laplacian 3436 → 1822、梯度 22.89 → 19.01，明显更糊，
-                // 而 RMSE 只从 15.59 微降到 14.89（"模糊能骗过 RMSE"）。
-                // 所以这里只留 `sourceSize`，不要 mipmap。
-
+                // 不要加 mipmap：与 layer 同开会把 mip 放大到整张原图，反而明显更糊。
                 layer.enabled: true
-                // FBO 按设备像素分配，避免 DPR>1 时的重采样模糊
+                // FBO 按设备像素分配，避免 DPR>1 时模糊。
                 layer.textureSize: Qt.size(
                     Math.ceil(width * Screen.devicePixelRatio),
                     Math.ceil(height * Screen.devicePixelRatio))
                 layer.smooth: true
             }
 
-            // 遮罩源：预制的**上圆下直**遮罩图（见 resources/poster_mask.png）。
-            //
-            // 用 `BorderImage` 做 9-slice 拉伸：上两个圆角区按原样保留、
-            // 只拉伸中间那条纯色区域，因此适配任意卡片尺寸而**圆角不变形**
-            // （普通 `Image` 拉伸会把圆弧拉成椭圆）。
-            //
-            // 具体裁切由下面的 `MultiEffect` 完成；`BorderImage` 只负责
-            // 把遮罩图**按当前卡片尺寸**生成出来。
-            //
-            // `border` 取"圆角半径 + 1" = 9：确保 9 宫格的"角"完整包含
-            // 整段圆弧，否则拉伸会切到弧线。
-            //
-            // **不要让它可见**：它与封面同矩形，但下两角是直角、中间纯白，
-            // 画出来就是一张白板把封面盖死。它在 MultiEffect 遮罩路径下
-            // 是安全的 —— 那里通过 `layer` 取纹理，不看 visible。
+            // 用 BorderImage 9-slice 适配任意尺寸（border=圆角半径+1，避免切到弧线）；
+            // visible:false：MultiEffect 走 layer 取纹理，不看可见性。
             BorderImage {
                 id: coverMask
                 anchors.fill: parent
@@ -181,24 +104,20 @@ Rectangle {
                 visible: false
 
                 layer.enabled: true
-                // 遮罩纹理也按设备像素生成：125%/150% 缩放下圆角边缘不发虚
-                // （纯色硬边，成本可忽略）
+                // 遮罩纹理同样按设备像素生成，避免高缩放下圆角发虚。
                 layer.textureSize: Qt.size(
                     Math.ceil(width * Screen.devicePixelRatio),
                     Math.ceil(height * Screen.devicePixelRatio))
             }
 
-            // 圆角裁切：以 coverMask 的 **alpha** 为遮罩渲染封面。
+            // 圆角裁切：以 coverMask 的 alpha 为遮罩渲染封面。
             Item {
-                // 逻辑尺寸（也就是最终显示尺寸）
                 readonly property int logicalWidth: coverArea.width
                 readonly property int logicalHeight: coverArea.height
                 readonly property real dpr: Math.max(1, Screen.devicePixelRatio)
 
                 anchors.fill: parent
-                // 效果层按设备像素放大，再整体缩回逻辑尺寸 ——
-                // 于是内部所有按 width/height 分配的纹理（含遮罩合成）
-                // 都是 DPR 倍分辨率，显示时是 1:1，不再糊
+                // 按设备像素放大后再缩回逻辑尺寸，使内部纹理达到 DPR 倍分辨率。
                 width: logicalWidth * dpr
                 height: logicalHeight * dpr
                 scale: 1 / dpr
@@ -211,13 +130,12 @@ Rectangle {
                     source: coverImage
                     maskEnabled: true
                     maskSource: coverMask
-                    // 阈值语义（Qt 文档）：alpha < min 的像素被裁掉。
-                    // 遮罩透明区 alpha=0、实体区 alpha=1，0.5 是天然中间值。
+                    // 遮罩透明区 alpha=0、实体区 alpha=1，0.5 为中间阈值。
                     maskThresholdMin: 0.5
                 }
             }
 
-            // 无封面占位：居中短横线（与旧版 _make_placeholder 视觉一致）
+            // 无封面占位：居中短横线（与旧版 _make_placeholder 一致）。
             Rectangle {
                 anchors.centerIn: parent
                 width: Math.round(parent.width * 0.4)
@@ -226,7 +144,6 @@ Rectangle {
                 visible: !coverImage.visible
             }
 
-            // 匹配状态标记（文案与是否显示都看 badgeText）
             Rectangle {
                 anchors.left: parent.left
                 anchors.top: parent.top
@@ -235,14 +152,8 @@ Rectangle {
                 width: badgeLabel.implicitWidth + Theme.spacingMd
                 height: 20
                 radius: Theme.radiusSm
-                // 「待匹配」是要用户动手的待办（橙）；「本地」只是说明
-                // 它没有 Bangumi 侧数据（中性灰），不该抢眼。
-                //
-                // 灰是**写死的两个值**，不能拿 `textSecondary` /
-                // `textTertiary` 顶：那两个是**文字色**，白字压上去对不齐
-                // —— 亮色主题下 `textTertiary`(#8E97A4) 只有 2.9:1，
-                // 暗色主题下 `textSecondary`(#9BA3B4) 更浅。这两个值对白字
-                // 都在 4.8:1 上下（与 ErrorToast / Main 的浮层同类写法）。
+                // 「待匹配」用橙色（待办），「本地」用中性灰；灰色值写死，
+                // 不拿文字色顶替，以保证白字对比度。
                 color: root.matchState === "pending"
                        ? Theme.warningColor
                        : (Theme.dark ? "#4B5563" : "#6B7280")
@@ -257,9 +168,7 @@ Rectangle {
             }
         }
 
-        // ---- 文本区 ----
-        //
-        // 外面包一层**带下圆角的背景矩形**。
+        // 文本区：带下圆角的背景，与卡片圆角衔接。
         Rectangle {
             id: textArea
             width: parent.width
@@ -277,12 +186,8 @@ Rectangle {
                 rightPadding: 10
                 spacing: 2
 
-                // 标题 / 集数比全局字号各放大 2px / 1px。
-                //
-                // 为什么不再直接用 Theme.fontMd / fontSm：换成霞鹜文楷这类
-                // 字面（x-height）偏小的字体后，200px 宽的海报卡片上
-                // 14px 标题显得明显偏小、发虚。这里只在**海报卡片**内放大，
-                // 不动全局字号 —— 表单 / 导航的 14px 视觉是正常的。
+                // 卡片内标题/集数字号比全局大 2px/1px：
+                // 霞鹜文楷 x-height 偏小，200px 宽卡片上原字号显得偏小、发虚。
                 Text {
                     width: parent.width - parent.leftPadding - parent.rightPadding
                     text: root.title

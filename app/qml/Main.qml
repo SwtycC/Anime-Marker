@@ -6,6 +6,8 @@ import QtQuick.Layouts
 
 // 上下文属性由 Python 注入，qmllint 看不到，整文件关闭 unqualified 告警。
 // qmllint disable unqualified
+// 按需加载的页面/弹窗取 Loader.item 只推导为 QObject，静态查不到其成员。
+// qmllint disable missing-property
 
 // 主窗口：StatusBar 占布局底栏；NavBar 为 overlay，手动定位避免进入布局流。
 ApplicationWindow {
@@ -38,12 +40,87 @@ ApplicationWindow {
     // 详情页来源页：跨页进详情要恢复 browseStack 与 currentPage；入口统一写本属性。
     property int detailOriginPage: 0
 
+    // ---- 懒加载：页面/弹窗首次用到时才实例化（同步），之后保留不销毁 ----
+    property bool _detailPageLoaded: false
+    property bool _inProgressPageLoaded: false
+    property bool _timelinePageLoaded: false
+    property bool _subscriptionPageLoaded: false
+    property bool _settingsPageLoaded: false
+    property bool _uploadDialogLoaded: false
+    property bool _addAnimeDialogLoaded: false
+    property bool _deleteDialogLoaded: false
+    property bool _matchDialogLoaded: false
+    property bool _posterDialogLoaded: false
+    property bool _aboutDialogLoaded: false
+    property bool _changelogDialogLoaded: false
+    property bool _updateDialogLoaded: false
+
+    // 进入详情页的统一入口：按当前页记来源，确保详情页已实例化再载入并跳转。
+    function openDetail(subjectId) {
+        window.detailOriginPage = window.currentPage
+        window._detailPageLoaded = true
+        if (detailLoader.item)
+            detailLoader.item.load(subjectId)
+        browseStack.currentIndex = 1
+        window.currentPage = 0
+    }
+
+    // ---- 弹窗入口：先置标志让 Loader 同步实例化，再调用 item ----
+    function openUploadDialog() {
+        window._uploadDialogLoaded = true
+        if (uploadDialogLoader.item)
+            uploadDialogLoader.item.open()
+    }
+
+    function openAddAnimeDialog() {
+        window._addAnimeDialogLoaded = true
+        if (addAnimeDialogLoader.item)
+            addAnimeDialogLoader.item.open()
+    }
+
+    function openDeleteDialog(targetId, title) {
+        window._deleteDialogLoaded = true
+        if (deleteDialogLoader.item)
+            deleteDialogLoader.item.ask(targetId, title)
+    }
+
+    function openMatchDialog(subjectId, subjectTitle) {
+        window._matchDialogLoaded = true
+        if (matchDialogLoader.item)
+            matchDialogLoader.item.open(subjectId, subjectTitle)
+    }
+
+    function openPosterDialog(subjectId, title) {
+        window._posterDialogLoaded = true
+        if (posterDialogLoader.item)
+            posterDialogLoader.item.open(subjectId, title)
+    }
+
+    function openAboutDialog() {
+        window._aboutDialogLoaded = true
+        if (aboutDialogLoader.item)
+            aboutDialogLoader.item.open()
+    }
+
+    function openChangelogDialog() {
+        window._changelogDialogLoaded = true
+        if (changelogDialogLoader.item)
+            changelogDialogLoader.item.open()
+    }
+
+    function openUpdateDialog(tagText) {
+        window._updateDialogLoaded = true
+        if (updateDialogLoader.item)
+            updateDialogLoader.item.open(tagText || "")
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
         // 海报墙与详情页共用 browseStack；跨页进详情须同时改 browseStack.currentIndex 与 window.currentPage。
         // currentPage 不能直接赋给 pageStack.currentIndex，否则会断开绑定。
+        // 非当前页由 Loader 按需实例化（active 绑 _xxxLoaded），首帧不建不可见页面。
         StackLayout {
             id: pageStack
             objectName: "pageStack"
@@ -60,84 +137,96 @@ ApplicationWindow {
                     id: wallPage
                     objectName: "posterWallPage"   // 诊断/探针用
                     onSubjectClicked: function (subjectId) {
-                        window.detailOriginPage = window.currentPage
-                        detailPage.load(subjectId)
-                        browseStack.currentIndex = 1
+                        window.openDetail(subjectId)
                     }
-                    onAddAnimeRequested: addAnimeDialog.open()
+                    onAddAnimeRequested: window.openAddAnimeDialog()
                 }
 
-                DetailPage {
-                    id: detailPage
-                    objectName: "detailPage"
-                    // 删除不可逆，先二次确认。
-                    onDeleteRequested: function (subjectId) {
-                        deleteDialog.ask(subjectId,
-                                         detailPage.subject.title || "")
+                Loader {
+                    id: detailLoader
+                    active: window._detailPageLoaded
+                    sourceComponent: DetailPage {
+                        id: detailPage
+                        objectName: "detailPage"
+                        // 删除不可逆，先二次确认。
+                        onDeleteRequested: function (subjectId) {
+                            window.openDeleteDialog(subjectId,
+                                                    detailPage.subject.title || "")
+                        }
                     }
                 }
             }
 
-            InProgressPage {
-                id: inProgressPage
-                objectName: "inProgressPage"   // 自动化脚本通过 objectName 找页
-                onSubjectClicked: function (subjectId) {
-                    window.detailOriginPage = window.currentPage
-                    detailPage.load(subjectId)
-                    browseStack.currentIndex = 1
-                    window.currentPage = 0
-                }
-                onStatusMessage: function (text) {
-                    statusBar.setMessage(text, 5000)
-                }
-                onPlayEpisode: function (episodeId) {
-                    if (typeof player !== "undefined" && player)
-                        player.playEpisode(episodeId)
-                }
-                // QML 的 console.log 进不了日志文件，经 Python 记录。
-                onNextEpisodeClicked: function (subjectTitle, subjectId,
-                                                episodeId, hint) {
-                    if (typeof player !== "undefined" && player)
-                        player.logNextEpisodeClick(subjectTitle, subjectId,
-                                                   episodeId, hint)
-                }
-            }
-
-            TimelinePage {
-                id: timelinePage
-                objectName: "timelinePage"
-                onUploadRequested: uploadDialog.open()
-                onSubjectClicked: function (subjectId) {
-                    if (subjectId <= 0)
-                        return
-                    window.detailOriginPage = window.currentPage
-                    detailPage.load(subjectId)
-                    browseStack.currentIndex = 1
-                    window.currentPage = 0
-                }
-                onStatusMessage: function (text) {
-                    statusBar.setMessage(text, 5000)
+            Loader {
+                id: inProgressLoader
+                active: window._inProgressPageLoaded
+                sourceComponent: InProgressPage {
+                    id: inProgressPage
+                    objectName: "inProgressPage"   // 自动化脚本通过 objectName 找页
+                    onSubjectClicked: function (subjectId) {
+                        window.openDetail(subjectId)
+                    }
+                    onStatusMessage: function (text) {
+                        statusBar.setMessage(text, 5000)
+                    }
+                    onPlayEpisode: function (episodeId) {
+                        if (typeof player !== "undefined" && player)
+                            player.playEpisode(episodeId)
+                    }
+                    // QML 的 console.log 进不了日志文件，经 Python 记录。
+                    onNextEpisodeClicked: function (subjectTitle, subjectId,
+                                                    episodeId, hint) {
+                        if (typeof player !== "undefined" && player)
+                            player.logNextEpisodeClick(subjectTitle, subjectId,
+                                                       episodeId, hint)
+                    }
                 }
             }
 
-            SubscriptionPage {
-                id: subscriptionPage
-                objectName: "subscriptionPage"   // 自动化脚本通过 objectName 找页
-                onStatusMessage: function (text) {
-                    statusBar.setMessage(text, 5000)
-                }
-                // 跨页进详情同样要记来源页、切 browseStack、再切回外层页。
-                onSubjectClicked: function (subjectId) {
-                    if (subjectId <= 0)
-                        return
-                    window.detailOriginPage = window.currentPage
-                    detailPage.load(subjectId)
-                    browseStack.currentIndex = 1
-                    window.currentPage = 0
+            Loader {
+                id: timelineLoader
+                active: window._timelinePageLoaded
+                sourceComponent: TimelinePage {
+                    id: timelinePage
+                    objectName: "timelinePage"
+                    onUploadRequested: window.openUploadDialog()
+                    onSubjectClicked: function (subjectId) {
+                        if (subjectId <= 0)
+                            return
+                        window.openDetail(subjectId)
+                    }
+                    onStatusMessage: function (text) {
+                        statusBar.setMessage(text, 5000)
+                    }
                 }
             }
 
-            SettingsPage     { id: settingsPage; objectName: "settingsPage" }
+            Loader {
+                id: subscriptionLoader
+                active: window._subscriptionPageLoaded
+                sourceComponent: SubscriptionPage {
+                    id: subscriptionPage
+                    objectName: "subscriptionPage"   // 自动化脚本通过 objectName 找页
+                    onStatusMessage: function (text) {
+                        statusBar.setMessage(text, 5000)
+                    }
+                    // 跨页进详情同样要记来源页、切 browseStack、再切回外层页。
+                    onSubjectClicked: function (subjectId) {
+                        if (subjectId <= 0)
+                            return
+                        window.openDetail(subjectId)
+                    }
+                }
+            }
+
+            Loader {
+                id: settingsLoader
+                active: window._settingsPageLoaded
+                sourceComponent: SettingsPage {
+                    id: settingsPage
+                    objectName: "settingsPage"
+                }
+            }
         }
 
         // ============ 底部状态栏 ============
@@ -154,24 +243,32 @@ ApplicationWindow {
         }
     }
 
-    // 切页时按需刷新；页面索引：0=海报墙/详情 1=收藏 2=动态 3=订阅 4=设置。
+    // 切页时按需刷新并激活该页 Loader；页面索引：0=海报墙/详情 1=收藏 2=动态 3=订阅 4=设置。
     onCurrentPageChanged: {
         if (currentPage === 4) {
-            settingsPage.refresh()
+            const wasLoaded = window._settingsPageLoaded
+            window._settingsPageLoaded = true
+            // 首次创建时 Component.onCompleted 已加载过，不重复 refresh。
+            if (wasLoaded && settingsLoader.item)
+                settingsLoader.item.refresh()
             return
         }
         // timeline 不是 Property，直接赋 entries 会断开绑定；须调 reload()。
         if (currentPage === 2) {
-            timelinePage.reload()
+            window._timelinePageLoaded = true
+            if (timelineLoader.item)
+                timelineLoader.item.reload()
             return
         }
         if (currentPage === 3) {
+            window._subscriptionPageLoaded = true
             if (typeof rss !== "undefined" && rss)
                 rss.reload()
             return
         }
         // 收藏页只失效缓存，不自动联网（拉取仍需用户点「刷新」）。
         if (currentPage === 1) {
+            window._inProgressPageLoaded = true
             if (typeof library !== "undefined" && library)
                 library.reloadInProgress()
         }
@@ -179,7 +276,7 @@ ApplicationWindow {
 
     // 返回海报墙不调 library.reload()：它会重建全部 Repeater 卡片并重新解码封面。
     Connections {
-        target: detailPage
+        target: detailLoader.item
         function onBackRequested() {
             browseStack.currentIndex = 0
             window.currentPage = window.detailOriginPage
@@ -188,7 +285,7 @@ ApplicationWindow {
 
     // ============ 详情页 → 播放 / 重新匹配 ============
     Connections {
-        target: detailPage
+        target: detailLoader.item
 
         function onPlayEpisode(episodeId) {
             if (typeof player !== "undefined" && player)
@@ -198,13 +295,13 @@ ApplicationWindow {
         function onRematchRequested(subjectId) {
             var subj = typeof library !== "undefined" && library
                        ? library.subject(subjectId) : null
-            matchDialog.open(subjectId, subj ? subj.title : "")
+            window.openMatchDialog(subjectId, subj ? subj.title : "")
         }
 
         function onPosterRequested(subjectId) {
             var subj = typeof library !== "undefined" && library
                        ? library.subject(subjectId) : null
-            posterDialog.open(subjectId, subj ? subj.title : "")
+            window.openPosterDialog(subjectId, subj ? subj.title : "")
         }
 
         // 标签编辑提示走顶部浮条而非状态栏。
@@ -218,27 +315,31 @@ ApplicationWindow {
     Connections {
         target: typeof library !== "undefined" && library ? library : null
         function onTagsChanged(subjectId) {
-            if (detailPage.subjectId === subjectId)
-                detailPage.reloadTagRows()
+            const d = detailLoader.item
+            if (d && d.subjectId === subjectId)
+                d.reloadTagRows()
         }
         // 集数列表变化后重取详情；refreshEpisodes() 保留滚动位置与编辑态。
         function onEpisodesChanged() {
-            if (detailPage.subjectId > 0)
-                detailPage.refreshEpisodes()
+            const d = detailLoader.item
+            if (d && d.subjectId > 0)
+                d.refreshEpisodes()
         }
         // 自动完结等路径只发 subjectsChanged，这里同步详情页收藏状态。
         function onSubjectsChanged() {
-            if (detailPage.subjectId > 0)
-                detailPage.refreshCollectType()
+            const d = detailLoader.item
+            if (d && d.subjectId > 0)
+                d.refreshCollectType()
         }
         // 不能无条件 load()：会滚回顶部并重发 requestCollectType；先比对快照再刷新。
         function onCollectTypeChanged(subjectId) {
+            const d = detailLoader.item
             // subjectId=0 为批量变化，刷新当前打开的详情页。
-            if (detailPage.subjectId <= 0)
+            if (!d || d.subjectId <= 0)
                 return
-            if (subjectId !== 0 && detailPage.subjectId !== subjectId)
+            if (subjectId !== 0 && d.subjectId !== subjectId)
                 return
-            detailPage.refreshCollectType()
+            d.refreshCollectType()
         }
         function onStatusMessage(text) {
             banner.show(text)
@@ -254,39 +355,50 @@ ApplicationWindow {
     }
 
     // ============ 上传对话框 ============
-    UploadDialog {
-        id: uploadDialog
+    Loader {
+        id: uploadDialogLoader
+        active: window._uploadDialogLoaded
+        sourceComponent: UploadDialog {
+            id: uploadDialog
+            objectName: "uploadDialog"
 
-        // 上传成功后动态页重取，让已传记录带上 bgm 标记。
-        onVisibleChanged: {
-            if (!visible)
-                timelinePage.reload()
+            // 上传成功后动态页重取，让已传记录带上 bgm 标记。
+            onVisibleChanged: {
+                if (!visible && window._timelinePageLoaded
+                        && timelineLoader.item)
+                    timelineLoader.item.reload()
+            }
         }
     }
 
     // ============ 添加动漫对话框 ============
     // 流程：选目录 → scanner.addFolder → subjectAdded 进详情 / failed 窗内报错。
-    AddAnimeDialog {
-        id: addAnimeDialog
+    Loader {
+        id: addAnimeDialogLoader
+        active: window._addAnimeDialogLoaded
+        sourceComponent: AddAnimeDialog {
+            id: addAnimeDialog
+            objectName: "addAnimeDialog"
 
-        // addFolder 返回结构化结果：ok=开始扫描，exists=已存在，message=失败原因。
-        onSubmitted: function (folder, match) {
-            if (typeof scanner === "undefined" || !scanner) {
-                addAnimeDialog.onResult(false, "扫描服务不可用")
-                return
+            // addFolder 返回结构化结果：ok=开始扫描，exists=已存在，message=失败原因。
+            onSubmitted: function (folder, match) {
+                if (typeof scanner === "undefined" || !scanner) {
+                    addAnimeDialog.onResult(false, "扫描服务不可用")
+                    return
+                }
+                var r = scanner.addFolder(folder, match)
+                if (r && r.ok === true)
+                    return
+                if (r && r.exists === true) {
+                    // 「已存在」走主题色提示条，可点击直达该动漫。
+                    addAnimeDialog.close()
+                    banner.show("「" + (r.name || "该动漫") + "」已在库中 · 点击查看",
+                                false, "subject", r.subjectId || 0)
+                    return
+                }
+                addAnimeDialog.onResult(false,
+                    (r && r.message) ? r.message : "添加失败")
             }
-            var r = scanner.addFolder(folder, match)
-            if (r && r.ok === true)
-                return
-            if (r && r.exists === true) {
-                // 「已存在」走主题色提示条，可点击直达该动漫。
-                addAnimeDialog.close()
-                banner.show("「" + (r.name || "该动漫") + "」已在库中 · 点击查看",
-                            false, "subject", r.subjectId || 0)
-                return
-            }
-            addAnimeDialog.onResult(false,
-                (r && r.message) ? r.message : "添加失败")
         }
     }
 
@@ -294,23 +406,23 @@ ApplicationWindow {
     Connections {
         target: typeof scanner !== "undefined" && scanner ? scanner : null
         function onSubjectAdded(subjectId) {
-            if (!addAnimeDialog.visible)
+            const dlg = addAnimeDialogLoader.item
+            if (!dlg || !dlg.visible)
                 return                    // 不是本小窗发起的（如全量扫描）
-            addAnimeDialog.close()
+            dlg.close()
             if (subjectId > 0) {
                 library.reload()          // 先刷新列表，详情页取到的数据才一致
-                window.detailOriginPage = 0
-                detailPage.load(subjectId)
-                browseStack.currentIndex = 1
                 window.currentPage = 0
+                window.openDetail(subjectId)
                 statusBar.setMessage("已添加并打开详情", 5000)
             } else {
                 statusBar.setMessage("未能添加该目录（详见日志）", 5000)
             }
         }
         function onFailed(msg) {
-            if (addAnimeDialog.visible)
-                addAnimeDialog.onResult(false, msg || "添加失败")
+            const dlg = addAnimeDialogLoader.item
+            if (dlg && dlg.visible)
+                dlg.onResult(false, msg || "添加失败")
         }
         // 网络匹配失败时琥珀色提示；条目已入库为待确认，非致命错误。
         function onMatchFailed(name, reason) {
@@ -321,61 +433,81 @@ ApplicationWindow {
 
     // ============ 删除确认对话框 ============
     // 不可逆操作须二次确认；确认后只删库记录（磁盘文件不动）。
-    ConfirmDialog {
-        id: deleteDialog
-        objectName: "deleteDialog"
-        danger: true
-        acceptText: "删除"
+    Loader {
+        id: deleteDialogLoader
+        active: window._deleteDialogLoaded
+        sourceComponent: ConfirmDialog {
+            id: deleteDialog
+            objectName: "deleteDialog"
+            danger: true
+            acceptText: "删除"
 
-        onConfirmed: function (subjectId) {
-            if (typeof library === "undefined" || !library) {
-                statusBar.setMessage("媒体库不可用，删除失败", 5000)
-                return
+            onConfirmed: function (subjectId) {
+                if (typeof library === "undefined" || !library) {
+                    statusBar.setMessage("媒体库不可用，删除失败", 5000)
+                    return
+                }
+                var r = library.deleteSubject(subjectId)
+                if (!r || r.ok !== true) {
+                    statusBar.setMessage((r && r.message) ? r.message : "删除失败",
+                                         6000)
+                    return
+                }
+                // 退出详情页：先切回海报墙，再回到进来时的外层页。
+                const d = detailLoader.item
+                if (d)
+                    d.load(0)
+                browseStack.currentIndex = 0
+                window.currentPage = window.detailOriginPage
+                // 成功用主题色提示，红色只留给失败。
+                banner.show(r.message || "已删除", false)
             }
-            var r = library.deleteSubject(subjectId)
-            if (!r || r.ok !== true) {
-                statusBar.setMessage((r && r.message) ? r.message : "删除失败",
-                                     6000)
-                return
-            }
-            // 退出详情页：先切回海报墙，再回到进来时的外层页。
-            detailPage.load(0)
-            browseStack.currentIndex = 0
-            window.currentPage = window.detailOriginPage
-            // 成功用主题色提示，红色只留给失败。
-            banner.show(r.message || "已删除", false)
-        }
 
-        onCancelled: {
+            onCancelled: {
+            }
         }
     }
 
     // ============ 手动匹配对话框 ============
-    MatchDialog {
-        id: matchDialog
+    Loader {
+        id: matchDialogLoader
+        active: window._matchDialogLoaded
+        sourceComponent: MatchDialog {
+            id: matchDialog
+            objectName: "matchDialog"
 
-        onApplied: function (subjectId) {
-            detailPage.load(subjectId)
-            library.reload()
-            statusBar.setMessage("已手动指定 Bangumi 条目", 5000)
+            onApplied: function (subjectId) {
+                const d = detailLoader.item
+                if (d)
+                    d.load(subjectId)
+                library.reload()
+                statusBar.setMessage("已手动指定 Bangumi 条目", 5000)
+            }
         }
     }
 
     // ============ 更换海报对话框 ============
-    PosterDialog {
-        id: posterDialog
+    Loader {
+        id: posterDialogLoader
+        active: window._posterDialogLoaded
+        sourceComponent: PosterDialog {
+            id: posterDialog
+            objectName: "posterDialog"
 
-        // 更换/恢复成功后详情页重取；海报墙靠 subjectsChanged 自动刷新。
-        onApplied: function (subjectId, message) {
-            if (detailPage.subjectId === subjectId)
-                detailPage.load(subjectId)
-            statusBar.setMessage(message, 5000)
-        }
+            // 更换/恢复成功后详情页重取；海报墙靠 subjectsChanged 自动刷新。
+            onApplied: function (subjectId, message) {
+                const d = detailLoader.item
+                if (d && d.subjectId === subjectId)
+                    d.load(subjectId)
+                statusBar.setMessage(message, 5000)
+            }
 
-        // 小窗打开期间详情页封面可能被改；关窗时按 subjectId 决定是否重取。
-        onVisibleChanged: {
-            if (!visible && detailPage.subjectId === subjectId && subjectId > 0)
-                detailPage.load(subjectId)
+            // 小窗打开期间详情页封面可能被改；关窗时按 subjectId 决定是否重取。
+            onVisibleChanged: {
+                const d = detailLoader.item
+                if (!visible && d && d.subjectId === subjectId && subjectId > 0)
+                    d.load(subjectId)
+            }
         }
     }
 
@@ -401,37 +533,49 @@ ApplicationWindow {
             if (typeof appMenu === "undefined" || !appMenu) return
             if (action === "update") {
                 // 先开小窗再查询，结果统一在小窗回显。
-                updateDialog.open()
+                window.openUpdateDialog("")
                 appMenu.checkUpdate()
             }
             else if (action === "logs")   appMenu.openLogsDir()
             else if (action === "help")   appMenu.openHelp()
-            else if (action === "about")  aboutDialog.open()
+            else if (action === "about")  window.openAboutDialog()
             else if (action === "issues") appMenu.openIssues()
         }
     }
 
-    AboutDialog {
-        id: aboutDialog
-        objectName: "aboutDialog"
-        version: appVersion
-        changelog: typeof appChangelog !== "undefined" && appChangelog
-                   ? appChangelog : []
-        onHistoryRequested: changelogDialog.open()
+    Loader {
+        id: aboutDialogLoader
+        active: window._aboutDialogLoaded
+        sourceComponent: AboutDialog {
+            id: aboutDialog
+            objectName: "aboutDialog"
+            version: appVersion
+            changelog: typeof appChangelog !== "undefined" && appChangelog
+                       ? appChangelog : []
+            onHistoryRequested: window.openChangelogDialog()
+        }
     }
 
     // 更新日志小窗（与「关于」小窗同源）
-    ChangelogDialog {
-        id: changelogDialog
-        objectName: "changelogDialog"
-        history: typeof appChangelogHistory !== "undefined" && appChangelogHistory
-                 ? appChangelogHistory : []
+    Loader {
+        id: changelogDialogLoader
+        active: window._changelogDialogLoaded
+        sourceComponent: ChangelogDialog {
+            id: changelogDialog
+            objectName: "changelogDialog"
+            history: typeof appChangelogHistory !== "undefined" && appChangelogHistory
+                     ? appChangelogHistory : []
+        }
     }
 
     // 应用内更新小窗
-    UpdateDialog {
-        id: updateDialog
-        objectName: "updateDialog"
+    Loader {
+        id: updateDialogLoader
+        active: window._updateDialogLoaded
+        sourceComponent: UpdateDialog {
+            id: updateDialog
+            objectName: "updateDialog"
+        }
     }
 
     // 检查更新的结果 → 状态栏 / 更新小窗。只有手动那次会来消息（自动静默）。
@@ -447,7 +591,7 @@ ApplicationWindow {
         }
 
         function onUpdatePrompt(tag) {
-            updateDialog.open(tag)
+            window.openUpdateDialog(tag)
         }
     }
 
@@ -465,10 +609,12 @@ ApplicationWindow {
 
         function onWatched(episodeId) {
             // 自动标记成功后刷新详情页集数列表（打勾状态）。
-            if (detailPage.subjectId > 0)
-                detailPage.load(detailPage.subjectId)
-            // 动态页数据源不是 Property，必须调 reload()。
-            timelinePage.reload()
+            const d = detailLoader.item
+            if (d && d.subjectId > 0)
+                d.load(d.subjectId)
+            // 动态页数据源不是 Property，必须调 reload()；未加载过则建页时会现取。
+            if (window._timelinePageLoaded && timelineLoader.item)
+                timelineLoader.item.reload()
         }
 
         function onProgressChanged(episodeId, progress) {
@@ -570,10 +716,11 @@ ApplicationWindow {
         function onFinished(matched, pending) {
             // 结论由 banner 播报，这里只收进度条；详情页正打开时重取。
             statusBar.stopProgress()
-            if (detailPage.subjectId > 0
+            const d = detailLoader.item
+            if (d && d.subjectId > 0
                     && window.currentPage === 0
                     && browseStack.currentIndex === 1)
-                detailPage.load(detailPage.subjectId)
+                d.load(d.subjectId)
         }
 
         function onFailed(msg) {
@@ -584,7 +731,7 @@ ApplicationWindow {
 
     // ============ 设置页消息 → 状态栏 ============
     Connections {
-        target: settingsPage
+        target: settingsLoader.item
         function onStatusMessage(text) {
             statusBar.setMessage(text, 5000)
         }
@@ -642,19 +789,24 @@ ApplicationWindow {
             statusBar.setMessage(message)
     }
 
-    // 诊断用：滚动设置页到指定位置。
+    // 诊断用：滚动设置页到指定位置（设置页未加载时先激活）。
     function debugScrollSettings(y) {
-        settingsPage.scrollTo(y)
+        window._settingsPageLoaded = true
+        if (settingsLoader.item)
+            settingsLoader.item.scrollTo(y)
     }
 
     // 诊断用：按控件 id 设置设置页的值。
     function debugSetField(fieldId, value) {
-        return settingsPage.debugSet(fieldId, value)
+        window._settingsPageLoaded = true
+        return settingsLoader.item ? settingsLoader.item.debugSet(fieldId, value)
+                                   : false
     }
 
     // 诊断用：触发表单保存，返回是否成功。
     function debugSaveSettings() {
-        return settingsPage.save()
+        window._settingsPageLoaded = true
+        return settingsLoader.item ? settingsLoader.item.save() : false
     }
 
     // 诊断用：滚动海报墙到指定位置。
@@ -668,23 +820,25 @@ ApplicationWindow {
         return wallPage.matchCount
     }
 
-    // 诊断用：打开指定条目的详情页。
+    // 诊断用：打开指定条目的详情页（未加载时先激活）。
     function debugOpenDetail(subjectId) {
-        window.detailOriginPage = window.currentPage
-        detailPage.load(subjectId)
-        browseStack.currentIndex = 1
-        window.currentPage = 0
-        return detailPage.subjectId
+        window.openDetail(subjectId)
+        return detailLoader.item ? detailLoader.item.subjectId : 0
     }
 
     // 诊断用：打开更换海报小窗。
     function debugOpenPosterDialog(subjectId, title) {
-        posterDialog.open(subjectId, title || "")
-        return posterDialog.visible
+        window.openPosterDialog(subjectId, title || "")
+        return posterDialogLoader.item ? posterDialogLoader.item.visible : false
     }
 
     // 诊断用：导出设置页的行布局几何。
     function debugSettings() {
+        window._settingsPageLoaded = true
+        const page = settingsLoader.item
+        if (!page)
+            return { "settingsPageHeight": 0, "widths": [],
+                     "rowCount": 0, "rows": [] }
         var rows = []
         function findRows(item, depth) {
             if (depth > 8 || !item || !item.children)
@@ -703,7 +857,7 @@ ApplicationWindow {
                 findRows(c, depth + 1)
             }
         }
-        findRows(settingsPage, 0)
+        findRows(page, 0)
         // 导出 ColumnLayout 宽度链，便于定位宽度在哪一层断掉。
         var widths = []
         function findColumns(item, depth) {
@@ -722,9 +876,9 @@ ApplicationWindow {
                 findColumns(c, depth + 1)
             }
         }
-        findColumns(settingsPage, 0)
+        findColumns(page, 0)
         return {
-            "settingsPageHeight": Math.round(settingsPage.height),
+            "settingsPageHeight": Math.round(page.height),
             "widths": widths,
             "rowCount": rows.length,
             "rows": rows
@@ -787,7 +941,7 @@ ApplicationWindow {
     // ---- 主题改动持久化 ----
     // 写入必须由用户操作触发；用 Theme.onDarkChanged 会在启动 applyTheme() 赋值时覆盖配置。
     Connections {
-        target: settingsPage
+        target: settingsLoader.item
 
         function onAccentPicked(value) {
             window.persistTheme()
@@ -807,7 +961,7 @@ ApplicationWindow {
 
     // ---- 设置页状态提示（顶部浮条）----
     Connections {
-        target: settingsPage
+        target: settingsLoader.item
         function onStatusMessage(text) {
             banner.show(text)
         }
@@ -931,13 +1085,12 @@ ApplicationWindow {
             if (msg.action === "settings") {
                 window.gotoPage(4)
                 // 不止切页，还要滚动到对应开关并高亮。
-                settingsPage.revealField("epAlignOrderBox")
+                if (settingsLoader.item)
+                    settingsLoader.item.revealField("epAlignOrderBox")
             } else if (msg.action === "subject" && msg.subjectId > 0) {
-                // 与海报墙进详情相同的跳转路径。
-                window.detailOriginPage = 0
-                detailPage.load(msg.subjectId)
-                browseStack.currentIndex = 1
+                // 与海报墙进详情相同的跳转路径；来源页固定回海报墙。
                 window.currentPage = 0
+                window.openDetail(msg.subjectId)
             }
         }
 

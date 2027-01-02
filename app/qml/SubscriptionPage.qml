@@ -361,7 +361,8 @@ Item {
                                 AppButton {
                                     objectName: "subDownloaderBtn"
                                     text: "下载器"
-                                    onClicked: downloaderDialog.open(sourceCard.modelData)
+                                    onClicked: root.openDownloaderDialog(
+                                                   sourceCard.modelData)
                                 }
 
                                 AppButton {
@@ -837,9 +838,22 @@ Item {
     }
 
     // ---- 下载器弹窗（标题过滤 + 保存到指定条目目录）----
-    RssDownloaderDialog {
-        id: downloaderDialog
-        objectName: "rssDownloaderDialog"
+    // 首次点「下载器」时才实例化（含较多表单控件），之后保留实例。
+    property bool _downloaderDialogLoaded: false
+    // Loader.item 静态只推导为 QObject；经 var 属性取用，避免 missing-property 误报。
+    readonly property var _downloaderDialog: downloaderDialogLoader.item
+    function openDownloaderDialog(source) {
+        root._downloaderDialogLoaded = true
+        if (root._downloaderDialog)
+            root._downloaderDialog.open(source)
+    }
+    Loader {
+        id: downloaderDialogLoader
+        active: root._downloaderDialogLoaded
+        sourceComponent: RssDownloaderDialog {
+            id: downloaderDialog
+            objectName: "rssDownloaderDialog"
+        }
     }
 
     // ---- 删除确认弹窗 ----
