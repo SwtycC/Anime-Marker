@@ -2,6 +2,7 @@
 
 匿名 API 限流（403）时回退到 releases/latest 的 302 重定向取 tag，
 再按发布命名约定拼下载地址；兜底路径无摘要，由 updater 校验版本资源。
+限流时还会抓发布 tag 页 HTML 提取「更新内容」，API 恢复后由调用方替换。
 所有失败都收敛到 UpdateInfo.state，不抛异常。
 """
 
@@ -12,6 +13,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date
+from html.parser import HTMLParser
 from urllib.parse import quote, unquote, urlparse
 
 from app import USER_AGENT, __version__
@@ -48,7 +50,9 @@ class UpdateInfo:
     asset_url 为空表示发布未附带安装包或状态不是 "newer"；
     asset_digest 形如 `sha256:<hex>`，重定向兜底路径下为空串。
     notes 是 Release 正文的「更新内容」小节（Markdown），notes_state 表示
-    来源：ok / empty（发布未写正文）/ rate_limited（重定向兜底拿不到正文）。
+    来源：ok（API 正文）/ html（限流时从发布页 HTML 提取，临时）/ empty /
+    rate_limited（兜底拿不到正文）。notes_retry_after 是 API 限流解除还需
+    等待的秒数（仅限流兜底时有值，0 表示未知）。
     """
 
     state: str
@@ -61,6 +65,7 @@ class UpdateInfo:
     asset_digest: str = ""
     notes: str = ""
     notes_state: str = ""
+    notes_retry_after: float = 0.0
 
 
 #: Release 正文模板里的更新内容小节标题；找不到时退而展示整篇正文。
@@ -92,6 +97,146 @@ def extract_release_notes(body: str) -> str:
         len(lines),
     )
     return "\n".join(lines[start:end]).strip()
+
+
+class _ReleaseBodyHTMLParser(HTMLParser):
+    """提取 GitHub 发布页正文区域的 HTML 并转成近似 Markdown 文本。"""
+
+    _HEADING_RE = re.compile(r"^h([1-6])$")
+    _BLOCK_TAGS = frozenset({"p", "li", "blockquote", "div", "section"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._started = False
+        self._done = False
+        # 正文 div 的嵌套层数，归零即结束，避免把页面其余部分也吃进来
+        self._depth = 0
+        self._anchors: list[str] = []
+        self._parts: list[str] = []
+
+    @staticmethod
+    def _is_body_div(tag: str, attrs: dict[str, str]) -> bool:
+        """判断起始标签是否为渲染后的 Release 正文容器。"""
+        if tag != "div":
+            return False
+        classes = attrs.get("class", "").split()
+        return ("markdown-body" in classes
+                or attrs.get("data-testid") == "markdown-body"
+                or attrs.get("data-test-selector") == "body-content")
+
+    def _line_break(self, count: int) -> None:
+        """保证当前输出末尾至少已有 count 个换行。"""
+        if not self._parts:
+            return
+        tail = "".join(self._parts[-4:])
+        existing = len(tail) - len(tail.rstrip("\n"))
+        if existing < count:
+            self._parts.append("\n" * (count - existing))
+
+    def handle_starttag(self, tag: str,
+                        attrs: list[tuple[str, str | None]]) -> None:
+        """识别正文容器并输出对应 Markdown 标记。"""
+        if self._done:
+            return
+        attr_map = {k: (v or "") for k, v in attrs}
+        if not self._started:
+            if self._is_body_div(tag, attr_map):
+                self._started = True
+                self._depth = 1
+            return
+        if tag == "div":
+            self._depth += 1
+        heading = self._HEADING_RE.match(tag)
+        if heading:
+            self._line_break(2)
+            self._parts.append("#" * int(heading.group(1)) + " ")
+        elif tag == "li":
+            self._line_break(1)
+            self._parts.append("- ")
+        elif tag in self._BLOCK_TAGS:
+            self._line_break(1)
+        elif tag == "br":
+            self._parts.append("\n")
+        elif tag in ("strong", "b"):
+            self._parts.append("**")
+        elif tag in ("code", "kbd"):
+            self._parts.append("`")
+        elif tag == "a":
+            self._anchors.append(attr_map.get("href", ""))
+            self._parts.append("[")
+        elif tag == "img" and attr_map.get("alt", "").strip():
+            self._line_break(1)
+            self._parts.append(attr_map["alt"].strip())
+
+    def handle_startendtag(self, tag: str,
+                           attrs: list[tuple[str, str | None]]) -> None:
+        """处理 `<br/>` 等自闭合标签。"""
+        if not self._started or self._done:
+            return
+        if tag == "br":
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        """关闭正文容器或补齐块级 / 行内标记的收尾。"""
+        if not self._started or self._done:
+            return
+        if tag == "div":
+            self._depth -= 1
+            if self._depth <= 0:
+                self._done = True
+                return
+        if self._HEADING_RE.match(tag):
+            self._line_break(2)
+        elif tag in self._BLOCK_TAGS:
+            self._line_break(2 if tag == "p" else 1)
+        elif tag in ("strong", "b"):
+            self._parts.append("**")
+        elif tag in ("code", "kbd"):
+            self._parts.append("`")
+        elif tag == "a":
+            href = self._anchors.pop() if self._anchors else ""
+            self._parts.append(f"]({href})" if href else "]")
+
+    def handle_data(self, data: str) -> None:
+        """收集正文文本并折叠 HTML 排版空白。"""
+        if not self._started or self._done:
+            return
+        data = data.replace("\u200b", "")
+        if not data.strip():
+            # 行内标签之间的单个空格是语义分隔，排版换行则直接丢弃
+            if "\n" not in data and data and self._parts:
+                last = self._parts[-1][-1:]
+                if last and not last.isspace():
+                    self._parts.append(" ")
+            return
+        self._parts.append(re.sub(r"[ \t\r\n]+", " ", data))
+
+    def markdown(self) -> str:
+        """返回整理后的 Markdown 文本。"""
+        text = "".join(self._parts)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        lines = [line.strip() for line in text.split("\n")]
+        return "\n".join(lines).strip()
+
+
+def extract_release_notes_from_html(page_html: str) -> str:
+    """从 GitHub 发布 tag 页 HTML 提取「更新内容」小节。
+
+    Args:
+        page_html: releases/tag/<tag> 页面 HTML。
+
+    Returns:
+        转成 Markdown 的小节正文；找不到正文区域或正文为空时返回空串。
+    """
+    parser = _ReleaseBodyHTMLParser()
+    try:
+        parser.feed(page_html or "")
+        parser.close()
+    except Exception as e:            # noqa: BLE001 —— 第三方页面结构不可控
+        log.info("解析发布页 HTML 失败：%s", e)
+        return ""
+    markdown = parser.markdown()
+    return extract_release_notes(markdown) if markdown else ""
 
 
 def pick_setup_asset(assets: object, tag: str = "") -> dict | None:
@@ -145,23 +290,68 @@ def _build_asset_url(tag: str) -> tuple[str, str]:
     return name, url
 
 
-def _rate_limit_error(resp) -> str:
-    """把 403 限流响应转为带恢复时间的提示文案。"""
-    detail = ""
+def _rate_limit_delay(resp) -> float:
+    """返回限流解除还需等待的秒数，响应里没有恢复时间时返回 0。"""
     try:
         reset = int(resp.headers.get("X-RateLimit-Reset") or 0)
     except (TypeError, ValueError):
         reset = 0
     if reset > 0:
-        seconds = reset - int(time.time())
+        seconds = reset - time.time()
         if seconds > 0:
-            minutes = max(1, (seconds + 59) // 60)
-            detail = f"，约 {minutes} 分钟后恢复"
+            return seconds
+    try:
+        retry_after = int(resp.headers.get("Retry-After") or 0)
+    except (TypeError, ValueError):
+        retry_after = 0
+    return float(retry_after) if retry_after > 0 else 0.0
+
+
+def _rate_limit_error(resp) -> str:
+    """把 403 限流响应转为带恢复时间的提示文案。"""
+    detail = ""
+    seconds = _rate_limit_delay(resp)
+    if seconds > 0:
+        minutes = max(1, int((seconds + 59) // 60))
+        detail = f"，约 {minutes} 分钟后恢复"
     return f"请求过于频繁（GitHub 限流{detail}），稍后再试"
 
 
+def _fetch_notes_from_release_page(url: str, timeout: float, proxy: str) -> str:
+    """抓取发布 tag 页 HTML 并提取「更新内容」小节。
+
+    Args:
+        url: 发布 tag 页地址（与 302 的 Location 同源）。
+        timeout: 请求超时，秒。
+        proxy: 代理地址，空串走系统代理。
+
+    Returns:
+        提取到的 Markdown 正文；网络 / HTTP 失败或页面上没有正文时返回空串。
+    """
+    import requests
+    try:
+        resp = requests.get(
+            url,
+            timeout=timeout,
+            proxies=({"http": proxy, "https": proxy} if proxy else None),
+            headers={"User-Agent": USER_AGENT,
+                     "Accept": "text/html,application/xhtml+xml"},
+        )
+    except Exception as e:  # noqa: BLE001 —— 兜底失败按拿不到正文处理
+        log.info("检查更新兜底：抓发布页失败（网络）：%s",
+                 describe_connection_error(e) or e)
+        return ""
+    if resp.status_code != 200:
+        log.info("检查更新兜底：抓发布页失败：HTTP %s", resp.status_code)
+        return ""
+    notes = extract_release_notes_from_html(resp.text)
+    if not notes:
+        log.info("检查更新兜底：发布页里没有找到更新内容")
+    return notes
+
+
 def _fetch_latest_via_redirect(timeout: float, proxy: str) -> UpdateInfo | None:
-    """通过 releases/latest 重定向取 tag，绕过 API 限流。
+    """通过 releases/latest 重定向取 tag 与发布页正文，绕过 API 限流。
 
     Args:
         timeout: 请求超时，秒。
@@ -203,9 +393,12 @@ def _fetch_latest_via_redirect(timeout: float, proxy: str) -> UpdateInfo | None:
     if state != "newer":
         return UpdateInfo(state, tag=tag, url=url)
     name, asset_url = _build_asset_url(tag)
+    notes = _fetch_notes_from_release_page(url, timeout, proxy)
+    log.info("检查更新（重定向兜底）：发布页正文%s", "已获取" if notes else "未获取")
     return UpdateInfo(state, tag=tag, url=url,
                       asset_url=asset_url, asset_name=name,
-                      notes_state="rate_limited")
+                      notes=notes,
+                      notes_state="html" if notes else "rate_limited")
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -297,8 +490,10 @@ def fetch_latest(timeout: float = TIMEOUT, proxy: str = "") -> UpdateInfo:
     if resp.status_code == 403:
         # 匿名 API 每 IP 每小时 60 次，共享出口很容易打满。
         log.info("检查更新：GitHub API 限流（403），改走 releases/latest 重定向兜底")
+        delay = _rate_limit_delay(resp)
         fallback = _fetch_latest_via_redirect(timeout, proxy)
         if fallback is not None:
+            fallback.notes_retry_after = delay
             return fallback
         log.info("检查更新失败：GitHub API 限流")
         return UpdateInfo("failed", error=_rate_limit_error(resp))

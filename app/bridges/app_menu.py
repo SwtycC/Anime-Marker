@@ -129,6 +129,9 @@ class AppMenuBridge(QObject):
         self._db = db
         self._worker: _UpdateWorker | None = None
         self._download_worker: _DownloadWorker | None = None
+        # 限流兜底拿到 HTML 正文后，按配额重置时间补查一次 API
+        self._notes_worker: _UpdateWorker | None = None
+        self._notes_timer: QTimer | None = None
         # 上次运行查到的新版本号 → **开软件就先把红点还原出来**，
         # 不等今天的检查（今天多半不查了，见 startInitialCheck）。
         # 直接赋值、不发信号：这会儿 QML 还没绑上来，发也没人听。
@@ -212,7 +215,7 @@ class AppMenuBridge(QObject):
 
     @Property(str, notify=updateCheckChanged)
     def updateNotesState(self) -> str:
-        """更新内容来源：ok / cached / empty / rate_limited（无新版时为空串）。"""
+        """更新内容来源：ok / html / cached / empty / rate_limited（无新版时为空串）。"""
         return self._update_notes_state
 
     @Property(bool, constant=True)
@@ -433,6 +436,54 @@ class AppMenuBridge(QObject):
             log.info("读取更新内容缓存失败：%s", e)
             return ""
 
+    def _schedule_notes_refresh(self, info: UpdateInfo) -> None:
+        """限流兜底后按配额重置时间补查一次 API，用于替换临时文案。
+
+        只补一次：仍失败就等用户下次手动检查，避免长期驻留时反复请求。
+        """
+        if self._notes_timer is None:
+            self._notes_timer = QTimer(self)
+            self._notes_timer.setSingleShot(True)
+            self._notes_timer.timeout.connect(self._refresh_notes)
+        delay = info.notes_retry_after if info.notes_retry_after > 0 else 60.0
+        # 多等 1.5 秒，避免刚好卡在重置瞬间又吃一次 403
+        ms = int(min(delay + 1.5, 24 * 3600) * 1000)
+        self._notes_timer.start(ms)
+        log.info("检查更新：约 %.0f 秒后补查 API 以替换更新内容", ms / 1000)
+
+    @Slot()
+    def _refresh_notes(self) -> None:
+        """后台重查一次 GitHub API，成功后替换 HTML 兜底文案。"""
+        if self._check_state not in ("available", "available_external"):
+            return
+        if self._notes_worker is not None and self._notes_worker.isRunning():
+            return
+        w = _UpdateWorker(self._config.get("bangumi", "proxy", ""))
+        w.done.connect(self._on_notes_refreshed)
+        w.finished.connect(lambda: self._retire_notes_worker(w))
+        self._notes_worker = w
+        w.start()
+
+    def _retire_notes_worker(self, w: _UpdateWorker) -> None:
+        """补查线程真正结束后摘引用。"""
+        if self._notes_worker is not w:
+            return
+        retire_worker(self, "_notes_worker", w)
+
+    def _on_notes_refreshed(self, info: UpdateInfo) -> None:
+        """把补查到的 API 正文替换掉当前临时文案（版本一致且仍在展示时才换）。"""
+        if info.state != "newer" or not info.notes or info.notes_state != "ok":
+            return
+        if self._check_state not in ("available", "available_external"):
+            return
+        if self._update_notes_state not in ("html", "rate_limited"):
+            return
+        if self._pending_info is None or self._pending_info.tag != info.tag:
+            return
+        log.info("检查更新：限流解除，更新内容已替换为 API 正文")
+        self._save_cached_notes(info.tag, info.notes)
+        self._set_update_notes(info.notes, "ok")
+
     def _set_update_state(
         self,
         state: str,
@@ -496,6 +547,8 @@ class AppMenuBridge(QObject):
                 self._pending_manual = True
             return
         self._pending_manual = bool(manual)
+        if self._notes_timer is not None:
+            self._notes_timer.stop()
         self._set_checking(True)
         # 代理每次现读（与 Bangumi 同一键）：设置页改完不必重启，空串则走系统代理。
         w = _UpdateWorker(self._config.get("bangumi", "proxy", ""))
@@ -529,8 +582,8 @@ class AppMenuBridge(QObject):
         # 否则断网一次红点就没了。
         if info.state == "newer":
             remember_latest(self._config, info.tag)
-            # 自动那次的正文也落盘：之后手动检查遇限流可直接用这份缓存
-            if info.notes:
+            # 只缓存 API 正文：HTML 兜底是临时文案，不能顶掉可信缓存
+            if info.notes and info.notes_state == "ok":
                 self._save_cached_notes(info.tag, info.notes)
             if self._latest_tag != info.tag:
                 self._latest_tag = info.tag
@@ -560,6 +613,8 @@ class AppMenuBridge(QObject):
                 if cached:
                     notes, notes_state = cached, "cached"
             self._set_update_notes(notes, notes_state)
+            if notes_state in ("html", "rate_limited"):
+                self._schedule_notes_refresh(info)
             self._set_check_state(
                 "available" if self._can_self_update(info)
                 else "available_external")
@@ -611,10 +666,16 @@ class AppMenuBridge(QObject):
         """退出时取消下载并等待更新相关线程（QmlApp.shutdown 调用）。"""
         if self._initial_timer is not None:
             self._initial_timer.stop()
+        if self._notes_timer is not None:
+            self._notes_timer.stop()
         w = self._worker
         if w is not None and w.isRunning():
             log.info("等待检查更新线程结束…")
             w.wait(ms)
+        nw = self._notes_worker
+        if nw is not None and nw.isRunning():
+            log.info("等待更新内容补查线程结束…")
+            nw.wait(ms)
         dw = self._download_worker
         if dw is not None and dw.isRunning():
             dw.cancel()
